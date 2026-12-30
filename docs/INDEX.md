@@ -7,6 +7,7 @@
 
 ## Architecture & Design
 - [ACCURACY_IMPROVEMENTS.md](ACCURACY_IMPROVEMENTS.md) - Quality improvements
+- [DATA_QUALITY_PLAN.md](DATA_QUALITY_PLAN.md) - Dashboard, grounded summaries, media filtering, and model evaluation
 - [SCHEDULER_BEHAVIOR.md](SCHEDULER_BEHAVIOR.md) - How scheduler works
 - [CPU_USAGE.md](CPU_USAGE.md) - CPU usage patterns
 

@@ -118,13 +118,43 @@ def package(date):
     (bundle / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False))
     return manifest
 
-def import_result(path):
+def import_result(path, diarization_path=None, manifest_path=None):
     from .db import import_colab_result
-    return import_colab_result(path)
+    return import_colab_result(path, diarization_path, manifest_path)
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2 and sys.argv[1] == "import":
-        print("imported", import_result(sys.argv[2]))
+    if len(sys.argv) > 1 and sys.argv[1] == "import":
+        import argparse
+        ap = argparse.ArgumentParser(description="Import or reimport a Colab result bundle.")
+        ap.add_argument("command", choices=["import"])
+        ap.add_argument("result")
+        ap.add_argument("--diarization", help="Diarization JSON (defaults to sibling diarization.json)")
+        ap.add_argument("--manifest", help="Bundle manifest (defaults to sibling manifest.json)")
+        args = ap.parse_args()
+        date = import_result(args.result, args.diarization, args.manifest)
+        from .analytics import weekly_report
+        from .db import init_db
+        connection = init_db()
+        segments = connection.execute(
+            "SELECT speaker, COUNT(*) AS count FROM segments WHERE date=? GROUP BY speaker",
+            (date,),
+        ).fetchall()
+        summary = {
+            "imported": date,
+            "segments": sum(row["count"] for row in segments),
+            "speakers": sorted(row["speaker"] for row in segments
+                               if row["speaker"] != "Unknown"),
+            "unknown_segments": next((row["count"] for row in segments
+                                      if row["speaker"] == "Unknown"), 0),
+            "media_segments_removed": connection.execute(
+                "SELECT COUNT(*) FROM media_audit WHERE date=?", (date,)
+            ).fetchone()[0],
+            "daily_analysis": [dict(row) for row in connection.execute(
+                "SELECT * FROM speaker_daily WHERE date=? ORDER BY speaker", (date,)
+            ).fetchall()],
+            "weekly_analysis": weekly_report(connection, date),
+        }
+        print(json.dumps(summary, ensure_ascii=False))
     else:
         date = sys.argv[1] if len(sys.argv) > 1 else (datetime.now(IST) - timedelta(days=1)).strftime("%Y-%m-%d")
         m = package(date)
