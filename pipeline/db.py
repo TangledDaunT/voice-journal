@@ -6,7 +6,7 @@ from .colab_pipeline import merge_speakers, map_recording_times
 from .media import remove_media_segments
 from .time_utils import format_ist
 DB=Path(os.environ.get("VOICE_JOURNAL_DB",Path.home()/"voice-journal-data/voice_journal.db"))
-_MEDIA_CLASSIFIER_VERSION = 3
+_MEDIA_CLASSIFIER_VERSION = 4
 def conn():
  DB.parent.mkdir(parents=True,exist_ok=True); c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
 def init_db():
@@ -21,7 +21,7 @@ def init_db():
   speaking_style TEXT NOT NULL,segment_count INTEGER NOT NULL,PRIMARY KEY(date,speaker));
  CREATE TABLE IF NOT EXISTS media_audit(id INTEGER PRIMARY KEY,date TEXT NOT NULL,
   start_ts TEXT,end_ts TEXT,speaker TEXT,text TEXT NOT NULL,reason TEXT NOT NULL,
-  confidence REAL NOT NULL);
+  confidence REAL NOT NULL,stage TEXT NOT NULL DEFAULT 'post_asr');
  """); c.commit(); _migrate(c); return c
 
 def _ensure_columns(connection, table, columns):
@@ -34,6 +34,8 @@ def _migrate(c):
  _ensure_columns(c, "days", {
   "summary_json": "TEXT",
   "media_classifier_version": "INTEGER NOT NULL DEFAULT 0",
+  "transcription_model": "TEXT",
+  "summary_model": "TEXT",
  })
  _ensure_columns(c, "segments", {
   "source_type": "TEXT NOT NULL DEFAULT 'speech'",
@@ -49,6 +51,9 @@ def _migrate(c):
   "emotion_distribution": "TEXT NOT NULL DEFAULT '{}'",
   "words_per_minute": "REAL NOT NULL DEFAULT 0",
   "analysis_basis": "TEXT NOT NULL DEFAULT 'transcript heuristic estimate'",
+ })
+ _ensure_columns(c, "media_audit", {
+  "stage": "TEXT NOT NULL DEFAULT 'post_asr'",
  })
  c.execute("CREATE INDEX IF NOT EXISTS idx_segments_date_time ON segments(date,start_ts)")
  c.execute("CREATE INDEX IF NOT EXISTS idx_events_date_time ON events(date,ts)")
@@ -193,11 +198,11 @@ def _reclassify_stale_days(c):
     (date, str(item.get("start")), str(item.get("end")), item.get("text", ""))).fetchone()
    if not exists:
     c.execute(
-     "INSERT INTO media_audit(date,start_ts,end_ts,speaker,text,reason,confidence) "
-     "VALUES(?,?,?,?,?,?,?)",
+     "INSERT INTO media_audit(date,start_ts,end_ts,speaker,text,reason,confidence,stage) "
+     "VALUES(?,?,?,?,?,?,?,?)",
      (date, str(item.get("start")), str(item.get("end")), item.get("speaker"),
       item.get("text", ""), item.get("reason", "unspecified"),
-      float(item.get("confidence") or 0.0)))
+      float(item.get("confidence") or 0.0), item.get("stage", "post_asr")))
   if removed_ids:
    c.executemany("DELETE FROM segments WHERE id=?", [(segment_id,) for segment_id in removed_ids])
   seen = set()
@@ -241,6 +246,10 @@ def _companion_path(result_path, supplied_path, name):
  return candidate if candidate.is_file() else None
 
 def _cap_speakers(segments, limit=4):
+ for segment in segments:
+  label = str(segment.get("speaker") or "").strip().lower()
+  if label in ("", "unknown", "speaker ?", "unidentified", "none"):
+   segment["speaker"] = "Unknown"
  durations = defaultdict(float)
  for segment in segments:
   speaker = segment.get("speaker") or "Unknown"
@@ -301,16 +310,20 @@ def import_colab_result(path, diarization_path=None, manifest_path=None):
  cigarette_count=_event_count(d,d.get("cigarette_count",0))
  events=(_sensor_events(d) if "cigarettes" in (d.get("esp32") or {})
          else d.get("events",[]))
+ models=d.get("model") if isinstance(d.get("model"),dict) else {}
+ transcription_model=models.get("transcription")
+ summary_model=models.get("summarization")
  sleep_periods=[event for event in events if event.get("type")=="likely_sleep"]
  sleep_start=sleep_periods[0]["ts"] if sleep_periods else d.get("sleep_start")
  sleep_end=sleep_periods[-1]["ts"] if sleep_periods else d.get("sleep_end")
  with c:
-  c.execute("INSERT INTO days(date,llm_output,summary,cigarette_count,sleep_start,sleep_end,media_classifier_version) VALUES(?,?,?,?,?,?,?) "
+  c.execute("INSERT INTO days(date,llm_output,summary,cigarette_count,sleep_start,sleep_end,media_classifier_version,transcription_model,summary_model) VALUES(?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(date) DO UPDATE SET llm_output=excluded.llm_output,summary=excluded.summary,"
             "cigarette_count=excluded.cigarette_count,sleep_start=excluded.sleep_start,sleep_end=excluded.sleep_end,"
-            "media_classifier_version=excluded.media_classifier_version",
+            "media_classifier_version=excluded.media_classifier_version,"
+            "transcription_model=excluded.transcription_model,summary_model=excluded.summary_model",
             (date,d.get("llm_output"),"",cigarette_count,sleep_start,sleep_end,
-             _MEDIA_CLASSIFIER_VERSION))
+             _MEDIA_CLASSIFIER_VERSION,transcription_model,summary_model))
   c.execute("DELETE FROM segments WHERE date=?",(date,))
   c.execute("DELETE FROM events WHERE date=?",(date,))
   c.execute("DELETE FROM speaker_daily WHERE date=?",(date,))
@@ -328,10 +341,11 @@ def import_colab_result(path, diarization_path=None, manifest_path=None):
      json.dumps(a["emotion_distribution"]),a["words_per_minute"],a["analysis_basis"])
     for a in analyses])
   c.executemany(
-   "INSERT INTO media_audit(date,start_ts,end_ts,speaker,text,reason,confidence) VALUES(?,?,?,?,?,?,?)",
+   "INSERT INTO media_audit(date,start_ts,end_ts,speaker,text,reason,confidence,stage) VALUES(?,?,?,?,?,?,?,?)",
    [(date,str(m.get("recorded_start") or m.get("start")),
      str(m.get("recorded_end") or m.get("end")),m.get("speaker"),m.get("text",""),
-     m.get("reason","unspecified"),m.get("confidence",0.0)) for m in media_audit])
+     m.get("reason","unspecified"),m.get("confidence",0.0),
+     m.get("stage","post_asr")) for m in media_audit])
  summary=_grounded_summary(segments,events,cigarette_count,len(media_audit))
  c.execute("UPDATE days SET summary=?,llm_output=?,summary_json=? WHERE date=?",
   (summary["text"],summary["text"],json.dumps(summary,ensure_ascii=False),date))

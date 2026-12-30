@@ -118,6 +118,43 @@ def test_media_filter_catches_hindi_and_historical_documentary_cues_only():
     assert any(item["reason"] == "historical documentary narration" for item in audit)
 
 
+def test_media_context_excludes_dinosaur_narration_across_speakers_and_keeps_hinglish():
+    lines = [
+        {"start": 0, "end": 8, "speaker": "Unknown",
+         "text": "Dinosaurs roamed the earth millions of years ago, long before humans existed."},
+        {"start": 8, "end": 16, "speaker": "Speaker 3",
+         "text": "These powerful predators hunted across the ancient landscape."},
+        {"start": 16, "end": 24, "speaker": "Speaker 4",
+         "text": "Fossils show how each species evolved during the Jurassic period."},
+        {"start": 25, "end": 30, "speaker": "Shreyansh",
+         "text": "Aaj ghar pe kya banana hai?"},
+        {"start": 31, "end": 37, "speaker": "Shivangi",
+         "text": "Haan, dal aur chawal bana lete hain."},
+        {"start": 40, "end": 45, "speaker": "Shreyansh",
+         "text": "Aaj movie dekhna hai, dinner ke baad."},
+        {"start": 50, "end": 56, "speaker": "Shreyansh",
+         "text": ("I watched Jurassic Park again last night, it was fun and the "
+                  "dinosaur scenes still look great.")},
+        {"start": 56, "end": 62, "speaker": "Shivangi",
+         "text": ("The dinosaurs and predators looked surprisingly believable, "
+                  "especially in the forest chase sequence.")},
+    ]
+
+    kept, audit = remove_media_segments(lines)
+
+    assert [segment["text"] for segment in kept] == [
+        "Aaj ghar pe kya banana hai?",
+        "Haan, dal aur chawal bana lete hain.",
+        "Aaj movie dekhna hai, dinner ke baad.",
+        ("I watched Jurassic Park again last night, it was fun and the "
+         "dinosaur scenes still look great."),
+        ("The dinosaurs and predators looked surprisingly believable, "
+         "especially in the forest chase sequence."),
+    ]
+    assert len(audit) == 3
+    assert {item["reason"] for item in audit} == {"documentary topic narration"}
+
+
 def test_analysis_aliases_prioritize_two_regular_speakers():
     speakers = [
         {"speaker": "Speaker 5", "regular_or_guest": "regular",

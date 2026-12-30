@@ -1624,7 +1624,12 @@ def voice_journal_status():
     return {"recording_window":"13:00-03:00 IST","speakers":speakers,
             "recordings":len(list((data/"recordings").rglob("*.wav"))),
             "cleaned":len(list((data/"cleaned").glob("*.mp3"))),
-            "cigarette_delta_threshold":70}
+            "cigarette_delta_threshold":55,
+            "cigarette_detection_note":(
+                "Peak delta >=55 and 60-second rolling mean >=45 sustained for "
+                "30 seconds; recovery requires rolling mean <35 for 30 seconds; "
+                "7-minute refractory period."
+            )}
 
 if __name__ == '__main__':
     import argparse

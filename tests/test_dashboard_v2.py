@@ -101,6 +101,8 @@ def test_audio_byte_range_and_dashboard_status(tmp_path, monkeypatch):
         client.request("GET", "/")
         page = client.getresponse().read().decode()
         assert "Show excluded media" in page
+        assert "Mean ASR confidence" in page
+        assert "sensor rule score" in page
         assert "active" in page
         client.close()
     finally:
@@ -141,24 +143,43 @@ def test_sensor_events_ground_summary_and_filter_media(tmp_path, monkeypatch):
         "cigarette_count": 99,
         "segments": [
             {"start": 1, "end": 3, "speaker": "Unknown",
-             "text": "Welcome back to my channel, Antarctica glacier adventure"}
+             "text": "Welcome back to my channel, Antarctica glacier adventure",
+             "confidence": 0.73},
+            {"start": 4, "end": 6, "speaker": "Shreyansh",
+             "text": "Aaj ghar pe kya banana hai?", "confidence": 0.73}
         ],
+        "model": {
+            "transcription": "faster-whisper/large-v3 + Hindi adapter",
+            "summarization": "Qwen/Qwen3-14B-AWQ",
+        },
         "esp32": {"cigarettes": [
-            {"start_iso": "2026-12-30T14:56:00+05:30"},
+            {"start_iso": "2026-12-30T14:56:00+05:30",
+             "peak_delta": 60, "duration_min": 1.0, "confidence": 0.82},
             {"start_iso": "2026-12-30T20:12:00+05:30"},
         ], "sleep": []},
     }))
     import_colab_result(result)
     connection = db.init_db()
     day = connection.execute(
-        "SELECT summary,cigarette_count FROM days WHERE date='2026-12-30'"
+        "SELECT summary,cigarette_count,transcription_model,summary_model "
+        "FROM days WHERE date='2026-12-30'"
     ).fetchone()
     assert day["cigarette_count"] == 2
-    assert "Mostly background media was excluded" in day["summary"]
+    assert day["transcription_model"] == "faster-whisper/large-v3 + Hindi adapter"
+    assert day["summary_model"] == "Qwen/Qwen3-14B-AWQ"
+    assert "Aaj ghar pe kya banana hai?" in day["summary"]
     assert "Antarctica" not in day["summary"]
     assert "14:56:00 IST" in day["summary"]
     assert "20:12:00 IST" in day["summary"]
-    assert connection.execute("SELECT COUNT(*) FROM segments").fetchone()[0] == 0
+    assert connection.execute("SELECT COUNT(*) FROM segments").fetchone()[0] == 1
+
+    import pipeline.dashboard as dashboard
+    monkeypatch.setattr(dashboard, "RECORDINGS", tmp_path / "recordings")
+    monkeypatch.setattr(dashboard, "DATA", tmp_path / "data")
+    status = dashboard.data("2026-12-30")
+    assert status["day"]["asr_confidence"] == 0.73
+    assert status["day"]["transcription_model"] == "faster-whisper/large-v3 + Hindi adapter"
+    assert json.loads(status["events"][0]["detail"])["confidence"] == 0.82
 
     media = classify_media_segment({
         "text": "",
@@ -172,14 +193,14 @@ def test_cigarette_detector_uses_sustained_peak_clearup_and_refractory():
 
     samples = []
     start = 1_798_650_000
-    for offset, delta in (
-        (0, 72), (30, 85), (60, 110), (90, 34),
-        (240, 80), (270, 95), (300, 30),
-        (600, 75), (630, 100), (660, 30),
-    ):
+    for offset in range(0, 1201, 10):
+        delta = 80 if offset < 120 else 85 if 800 <= offset < 920 else 0
+        if offset == 60:
+            delta = 107
         samples.append({"ts": start + offset, "mq_delta": delta, "mq": 400 + delta})
+
     found = cigarettes(samples)
     assert len(found) == 2
-    assert found[0]["peak_delta"] == 110
-    assert found[0]["end"] == start + 90
-    assert found[1]["start"] == start + 600
+    assert found[0]["peak_delta"] == 107
+    assert found[1]["peak_delta"] == 85
+    assert start + 800 <= found[1]["start"] <= start + 840

@@ -5,15 +5,20 @@ Architecture decision: **hybrid local + Colab**.
   cleaning with timestamp map, sherpa-onnx diarization (pyannote segmentation +
   ERes2Net embeddings, CPU), persistent speaker registry (`speakers.json`),
   Hindi2Hinglish-Swift transcription, ESP32 event extraction.
-- Google Colab (GPU): Whisper large-v3 fallback, optional gated IndicConformer
-  Hindi pass, and grounded Qwen summarization. These do not fit the HP.
+- Google Colab (T4 target): faster-whisper large-v3 supplies segment timestamps,
+  confidence, English recognition, and fallback; Hindi/Hinglish spans are
+  refined by the ungated Apache-2.0 `Trelis/whisper-hinglish-preview` using
+  Transformers fp16/SDPA and script-appropriate Whisper prompt tokens.
+  Grounded Qwen summarization prefers Qwen3-14B-AWQ with native AWQ loading and
+  falls back to Qwen2.5-7B only for a logged CUDA OOM. These do not fit the HP.
 - Speaker identity: cluster embedding matched by cosine similarity to registry;
   `pipeline.speakers.name_speaker("Speaker 1","Shreyansh")` once, remembered after.
 - Cleaned audio -> Google Drive (rclone remote `gdrive-personal:Voice Journal`,
   account shreyanshmishra2810@gmail.com); raw deleted only after size-verified upload.
-- Cigarette detection: delta >=70 sustained 30s (was 150; real cigarette 2026-12-30
-  14:56 peaked delta 107 and was missed), end delta <35, peak/clear-up tracking,
-  and a 7-minute refractory interval.
+- Cigarette detection: peak delta >=55 and a 60s rolling mean >=45 sustained
+  for 30s (no sample gap over 90s), recovery below rolling mean 35 sustained
+  for 30s, peak/clear-up tracking, and a 7-minute refractory interval. Events
+  also carry a heuristic sensor rule score; it is not a calibrated probability.
 - Sleep: dark (ch0<=2) + no motion >=45min.
 Parameters tracked: sleep/wake, cigarettes (time/duration/peak/clear-up), presence,
 conversation time/topics, speakers present, light usage, air-quality trend.
@@ -24,8 +29,10 @@ conversation time/topics, speakers present, light usage, air-quality trend.
 - DB: ~/voice-journal-data/voice_journal.db tables days, segments, events, speakers, recordings. Speaker rename in dashboard persists label to name (Shreyansh/Shivangi later).
 - Colab flow: cleaned audio + ESP32 events JSON go to Google Colab,
   `pipeline/colab_pipeline.py` filters media before grounded summarization,
-  uses Whisper large-v3 as English/Hinglish fallback and optional IndicConformer
-  for Hindi, then imports citation-backed results into SQLite.
+  uses faster-whisper large-v3 as timing/confidence baseline and fallback, with
+  Trelis/whisper-hinglish-preview for all Hindi-detected segments and segments
+  below 0.75 confidence (including English-translated low-confidence results),
+  then imports citation-backed results and model metadata into SQLite.
 - Cleaned audio to personal Drive shreyanshmishra2810@gmail.com via rclone remote gdrive-personal, raw deleted only after size verify. Blocker: that remote still needs user authorisation on HP.
 - Open questions: Colab account/auth method to automate, Drive authorisation, speaker naming once diarization labels seen, retention period for cleaned audio.
 
@@ -38,7 +45,9 @@ conversation time/topics, speakers present, light usage, air-quality trend.
   ~/voice-journal-data/colab-bundles/<date>/.
 - Colab: colab/voice_journal_daily.ipynb (GPU accelerator metadata, T4) runs the
   same pipeline/colab_pipeline.py when manually started. ASR unloads before the
-  preferred Qwen3-14B-AWQ summary model; Qwen2.5-7B-Instruct remains fallback.
+  preferred Qwen3-14B-AWQ summary model; Qwen2.5-7B-Instruct is only a fallback
+  after a logged CUDA OOM. Install AutoAWQ first and reinstall Transformers
+  >=4.51 afterwards because AutoAWQ pins an older Transformers version.
   Summary prose is never treated as evidence: imported daily summaries are
   rebuilt deterministically from retained speech and recorded ESP32 events.
   User signs in with personal Gmail and selects NVIDIA GPU runtime; script exits

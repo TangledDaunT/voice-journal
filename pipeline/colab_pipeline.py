@@ -1,19 +1,19 @@
-"""Predefined daily Google Colab job: media filtering + multilingual ASR + grounded summary.
+"""Predefined Google Colab job: pre-ASR media gate, multilingual ASR, and tiered summaries.
 
 Run INSIDE Colab on an NVIDIA GPU runtime (same code every day):
     !python colab_pipeline.py --date 2026-12-30 --audio cleaned.mp3 \
         --manifest manifest.json --esp32 esp32_events.json \
         --diarization diarization.json --out result.json
 
-- Hindi: optionally use the gated AI4Bharat IndicConformer checkpoint when
-  HF access is configured; Whisper large-v3 remains the English/Hinglish and
-  confidence fallback.
+- Hindi/Hinglish: refine eligible spans with the public Trelis Whisper adapter;
+  faster-whisper large-v3 supplies timestamps,
+  confidence, English recognition, and the fallback transcript.
 - Speaker classification happens locally on HP first (persistent Speaker N IDs);
   diarization turns are merged by time overlap. Colab keeps IDs separate from
   optional display names so users can rename speakers later in the dashboard.
-- LLM: prefer Qwen3-14B-AWQ on a 16GB T4 after ASR unload; fallback to
-  Qwen2.5-7B-Instruct. Summary evidence is restricted to retained speech and
-  sensor events, with transcript segment citations.
+- Daily summaries use grounded Qwen2.5-7B-Instruct; weekly reports use
+  Qwen3-14B-AWQ, with the daily model as the weekly CUDA-OOM fallback.
+  Summary evidence is restricted to retained speech and sensor events.
 - Output result.json is imported on HP by pipeline.db.import_colab_result,
   which also embeds chunks into the local vector store.
 Nothing here fakes GPU/auth: if CUDA is absent it exits with a clear error.
@@ -21,10 +21,26 @@ Nothing here fakes GPU/auth: if CUDA is absent it exits with a clear error.
 import argparse, json, math, re, sys
 from datetime import datetime, timedelta
 
-HINDI_ASR_MODEL = "ai4bharat/indic-conformer-600m-multilingual"
+HINDI_ASR_MODEL = "Trelis/whisper-hinglish-preview"
 WHISPER_FALLBACK_MODEL = "large-v3"
-SUMMARY_MODEL = "Qwen/Qwen3-14B-AWQ"
-SUMMARY_FALLBACK_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+HINDI_REFINE_CONFIDENCE_THRESHOLD = 0.75
+DAILY_SUMMARY_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+WEEKLY_SUMMARY_MODEL = "Qwen/Qwen3-14B-AWQ"
+SUMMARY_MODEL = DAILY_SUMMARY_MODEL
+SUMMARY_FALLBACK_MODEL = DAILY_SUMMARY_MODEL
+
+try:
+    from .asr_routing import choose_asr_route
+except ImportError:
+    from pipeline.asr_routing import choose_asr_route
+
+
+def _release_cuda_memory(torch):
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
 
 def _glossary_terms():
     import os
@@ -38,76 +54,119 @@ def transcribe(audio):
     from faster_whisper import WhisperModel
     model = WhisperModel(WHISPER_FALLBACK_MODEL, device="cuda", compute_type="float16")
     glossary_prompt = ", ".join(_glossary_terms())
-    segs, info = model.transcribe(audio, beam_size=5, word_timestamps=True,
-                                  condition_on_previous_text=False, vad_filter=True,
-                                  initial_prompt=glossary_prompt or None)
-    lines = [{"start": round(s.start, 2), "end": round(s.end, 2),
-              "text": s.text.strip(),
-              "confidence": round(max(0.0, min(1.0, math.exp(s.avg_logprob))), 4),
-              "no_speech_prob": round(s.no_speech_prob, 4),
-              "avg_logprob": round(s.avg_logprob, 4),
-              "words": [{"w": w.word, "start": round(w.start, 2), "end": round(w.end, 2)}
-                        for w in (s.words or [])]} for s in segs]
-    language = info.language
-    del model
-    torch.cuda.empty_cache()
-    indic_spans = language == "hi" or any(
-        re.search(r"[\u0900-\u097f]", line["text"])
-        or len(_HINGLISH_CUES.findall(line["text"])) >= 2
-        for line in lines
-    )
-    if indic_spans and __import__("os").environ.get("VJ_INDICCONFORMER_ENABLED") == "1":
-        try:
-            lines = _indicconformer_pass(audio, lines, default_hindi=language == "hi")
-        except Exception as ex:
-            print(f"IndicConformer unavailable; retaining Whisper Hindi transcript: {ex}",
-                  file=sys.stderr)
-    return lines, language
-
-def _indicconformer_pass(audio, whisper_lines, default_hindi=False):
-    """Run the gated Hindi checkpoint per Whisper speech span, preserving timing."""
-    import soundfile as sf
-    import numpy as np
-    import torch
-    from transformers import pipeline
-    model = None
     try:
-        with sf.SoundFile(audio) as source:
-            sample_rate = source.samplerate
-            if sample_rate != 16000:
-                raise ValueError(
-                    f"IndicConformer expects 16 kHz audio, received {sample_rate} Hz"
-                )
-            model = pipeline(
-                "automatic-speech-recognition",
-                model=HINDI_ASR_MODEL,
-                device=0,
-                trust_remote_code=True,
-            )
-            for line in whisper_lines:
-                has_hindi_cues = bool(re.search(r"[\u0900-\u097f]", line["text"])) or (
-                    len(_HINGLISH_CUES.findall(line["text"])) >= 2
-                )
-                if not default_hindi and not has_hindi_cues:
-                    continue
-                start = max(0, int(line["start"] * sample_rate))
-                end = min(len(source), int(line["end"] * sample_rate))
-                if end <= start or end - start < sample_rate // 2:
-                    continue
-                source.seek(start)
-                audio_span = source.read(end - start, dtype="float32", always_2d=True)
-                audio_span = audio_span.mean(axis=1)
-                result = model({"raw": np.asarray(audio_span),
-                                "sampling_rate": sample_rate})
-                candidate = str(result.get("text", "")).strip()
-                if candidate and len(candidate) >= 2 and line.get("confidence", 0.0) < 0.75:
-                    line["whisper_text"] = line["text"]
-                    line["text"] = candidate
-                    line["asr_model"] = HINDI_ASR_MODEL
+        segs, info = model.transcribe(audio, beam_size=5, word_timestamps=True,
+                                      condition_on_previous_text=False, vad_filter=True,
+                                      initial_prompt=glossary_prompt or None)
+        lines = [{"start": round(s.start, 2), "end": round(s.end, 2),
+                  "text": s.text.strip(),
+                  "confidence": round(max(0.0, min(1.0, math.exp(s.avg_logprob))), 4),
+                  "confidence_source": f"faster-whisper/{WHISPER_FALLBACK_MODEL}",
+                  "no_speech_prob": round(s.no_speech_prob, 4),
+                  "avg_logprob": round(s.avg_logprob, 4),
+                  "words": [{"w": w.word, "start": round(w.start, 2), "end": round(w.end, 2)}
+                            for w in (s.words or [])]} for s in segs]
+        language = info.language
     finally:
         del model
-        torch.cuda.empty_cache()
+        _release_cuda_memory(torch)
+    has_refinement_candidates = bool(lines) and (
+        language == "hi" or any(_should_refine_hindi_line(line) for line in lines)
+    )
+    if has_refinement_candidates:
+        lines = _refine_hindi_with_fallback(audio, lines, language)
+    return lines, language
+
+
+def _refine_hindi_with_fallback(audio, lines, language):
+    refined_lines = [dict(line) for line in lines]
+    try:
+        return _hindi_whisper_pass(audio, refined_lines, language=language)
+    except Exception as ex:
+        print(f"{HINDI_ASR_MODEL} unavailable; retaining large-v3 transcript: {ex}",
+              file=sys.stderr)
+        return lines
+
+
+def _should_refine_hindi_line(line):
+    try:
+        confidence = float(line.get("confidence", 1.0))
+    except (TypeError, ValueError):
+        confidence = 1.0
+    return (
+        confidence < HINDI_REFINE_CONFIDENCE_THRESHOLD
+        or bool(_DEVANAGARI.search(line["text"]))
+        or len(_HINGLISH_CUES.findall(line["text"])) >= 2
+    )
+
+
+def _is_hinglish_line(text):
+    has_devanagari = bool(_DEVANAGARI.search(text))
+    has_latin = bool(re.search(r"[A-Za-z]", text))
+    roman_hindi_cues = len(_HINGLISH_CUES.findall(text)) >= 2
+    return (has_devanagari and has_latin) or (not has_devanagari and roman_hindi_cues)
+
+
+def _hindi_whisper_pass(audio, whisper_lines, language=None):
+    """Refine Hindi/Hinglish candidates while retaining large-v3 timing/confidence."""
+    import torch
+    from faster_whisper.audio import decode_audio
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
+    waveform = decode_audio(audio, sampling_rate=16000)
+    processor = None
+    model = None
+    try:
+        processor = WhisperProcessor.from_pretrained(HINDI_ASR_MODEL)
+        model = WhisperForConditionalGeneration.from_pretrained(
+            HINDI_ASR_MODEL,
+            torch_dtype=torch.float16,
+            attn_implementation="sdpa",
+        ).to("cuda").eval()
+        for line in whisper_lines:
+            if language != "hi" and not _should_refine_hindi_line(line):
+                continue
+            start = max(0, int(line["start"] * 16000))
+            end = min(len(waveform), int(line["end"] * 16000))
+            if end <= start:
+                continue
+            features = processor.feature_extractor(
+                waveform[start:end], sampling_rate=16000, return_tensors="pt"
+            ).input_features.to(device="cuda", dtype=torch.float16)
+            tokenizer = processor.tokenizer
+            prompt = [
+                tokenizer.convert_tokens_to_ids("<|startoftranscript|>"),
+                tokenizer.convert_tokens_to_ids("<|hi|>"),
+            ]
+            if _is_hinglish_line(line["text"]):
+                prompt.extend(
+                    tokenizer("<|mixedcode|>", add_special_tokens=False).input_ids
+                )
+            prompt.extend((
+                tokenizer.convert_tokens_to_ids("<|transcribe|>"),
+                tokenizer.convert_tokens_to_ids("<|notimestamps|>"),
+            ))
+            generated = model.generate(
+                input_features=features,
+                decoder_input_ids=torch.tensor([prompt], device="cuda"),
+                max_new_tokens=440,
+            )
+            candidate = processor.batch_decode(
+                generated, skip_special_tokens=True
+            )[0].strip()
+            if candidate and len(candidate) >= 2:
+                line["whisper_text"] = line["text"]
+                if "words" in line:
+                    line["whisper_words"] = line.pop("words")
+                line["text"] = candidate
+                line["asr_model"] = HINDI_ASR_MODEL
+    finally:
+        del model
+        del processor
+        del waveform
+        _release_cuda_memory(torch)
     return whisper_lines
+
 
 def merge_speakers(lines, turns):
     for ln in lines:
@@ -116,7 +175,9 @@ def merge_speakers(lines, turns):
             ov = min(ln["end"], t["end"]) - max(ln["start"], t["start"])
             if ov > best_ov:
                 best, best_ov = t, ov
-        ln["speaker"] = (best.get("speaker") or best.get("name")) if best else "Speaker ?"
+        ln["speaker"] = (
+            best.get("speaker") or best.get("name") or "Unknown"
+        ) if best else "Unknown"
         if best and best.get("name"):
             ln["speaker_name"] = best["name"]
     return lines
@@ -133,7 +194,10 @@ _STRONG_MEDIA_CUES = (
     (re.compile(r"\b(?:game over|mission complete|level complete|you win|you lose)\b", re.I),
      "game narration"),
     (re.compile(r"\bthis (?:video|episode|reel|gameplay)\b", re.I), "media narration"),
+    (re.compile(r"\bthis (?:documentary|movie|film)\b", re.I), "media narration"),
     (re.compile(r"\b(?:in|iss) (?:this|the|yeh) (?:video|reel|gameplay|movie|episode)\b", re.I),
+     "media narration"),
+    (re.compile(r"\b(?:in|iss) (?:this|the|yeh) (?:documentary|film)\b", re.I),
      "media narration"),
     (re.compile(r"\b(?:video|reel|gameplay|movie) mein\b", re.I), "media narration"),
 )
@@ -150,6 +214,12 @@ _NARRATION_CUES = (
     re.compile(r"\b(?:watch|stay) (?:until|till) the end\b|\byou won't believe\b", re.I),
     re.compile(r"\b(?:in today's|in this) (?:video|documentary|reel|episode)\b", re.I),
 )
+_DOCUMENTARY_TOPIC_CUES = (
+    re.compile(r"\b(?:dinosaurs?|t-?rex|tyrannosaurus|jurassic|cretaceous|"
+               r"prehistoric|paleontologists?|fossils?)\b", re.I),
+    re.compile(r"\b(?:species|predators?|extinction|evolved|roamed|hunted|"
+               r"excavation|ancient civilization)\b", re.I),
+)
 _GEOGRAPHIC_MEDIA_CUES = (
     re.compile(r"\b(?:antarctica|antarctic|polar|glacier|ice sheet|ice shelf)\b", re.I),
     re.compile(r"\b(?:mountain range|mountains|expedition|research station)\b", re.I),
@@ -164,6 +234,10 @@ _ANTARCTIC_WINDOW_CUES = (
 )
 _HISTORICAL_DOCUMENTARY_CUES = re.compile(
     r"\b(?:germans?|norway|norwegian|nazis?|third reich|hitler|whale oil)\b", re.I
+)
+_UNKNOWN_NARRATION_VERBS = re.compile(
+    r"\b(?:travels?|journeys?|discovers?|encounters?|searches?|survives?|"
+    r"escapes?|returns?|continues?)\b", re.I
 )
 _HINDI_SUBSCRIBE_CUE = re.compile(r"(?:सब्सक्राइब|सब्सक्राइब करें)", re.I)
 _DEVANAGARI = re.compile(r"[\u0900-\u097f]")
@@ -182,12 +256,20 @@ _HINGLISH_CUES = re.compile(
 )
 
 
-def _narration_result(text, language_shift=False):
+def _narration_result(text, language_shift=False, contextual=False):
     words = re.findall(r"[a-z']+", text.lower())
     english_words = sum(word in _ENGLISH_FUNCTION_WORDS for word in words)
     hindi_cues = len(_HINGLISH_CUES.findall(text))
     enough_english = len(words) >= 30 and english_words >= 5 and english_words / len(words) >= 0.12
     narration_cues = sum(bool(pattern.search(text)) for pattern in _NARRATION_CUES)
+    topic_cues = sum(bool(pattern.search(text)) for pattern in _DOCUMENTARY_TOPIC_CUES)
+    topic_narration = (
+        contextual and len(words) >= 25 and english_words >= 4 and topic_cues >= 2
+        and hindi_cues == 0 and not _DEVANAGARI.search(text)
+    )
+    if topic_narration:
+        return {"is_media": True, "confidence": 0.94,
+                "reason": "documentary topic narration"}
     if (enough_english and hindi_cues == 0 and narration_cues >= 2):
         return {"is_media": True, "confidence": 0.9,
                 "reason": "sustained documentary narration"}
@@ -258,6 +340,12 @@ def classify_media_context(text, language_shift=False, unidentified_speaker=Fals
             and sum(bool(pattern.search(text)) for pattern in _GEOGRAPHIC_MEDIA_CUES) >= 2):
         return {"is_media": True, "confidence": 0.9,
                 "reason": "geographic documentary narration"}
+    if (unidentified_speaker and len(words) >= 35 and english_count >= 7
+            and not _HINGLISH_CUES.search(text) and not _DEVANAGARI.search(text)
+            and sum(bool(pattern.search(text)) for pattern in _NARRATION_CUES) >= 1
+            and _UNKNOWN_NARRATION_VERBS.search(text)):
+        return {"is_media": True, "confidence": 0.9,
+                "reason": "unidentified narrative voice"}
     narration = _narration_result(text, language_shift)
     if narration:
         return narration
@@ -281,10 +369,23 @@ def remove_media_segments(segments):
     window = []
 
     def classify_window(indices):
-        if not indices:
+        if len(indices) < 2:
             return
         text = " ".join(segments[index].get("text", "") for index in indices)
-        result = _antarctic_documentary_window(text)
+        result = _antarctic_documentary_window(text) or _narration_result(
+            text, contextual=True
+        )
+        if result and result["reason"] == "documentary topic narration":
+            speakers = {
+                str(segments[index].get("speaker") or "Unknown").strip().lower()
+                for index in indices
+            }
+            has_unknown_speaker = any(
+                speaker in {"", "unknown", "speaker ?", "unidentified", "none"}
+                for speaker in speakers
+            )
+            if len(speakers) > 1 and not has_unknown_speaker:
+                return
         if result:
             for index in indices:
                 if not results[index]["is_media"]:
@@ -307,6 +408,14 @@ def remove_media_segments(segments):
             current_start = _timeline_seconds(segment.get("start"))
             gap = current_start - previous_end if previous_end is not None and current_start is not None else 0
             if gap > 30 or gap < 0:
+                classify_window(window)
+                window = []
+        if window:
+            first_start = _timeline_seconds(segments[window[0]].get("start"))
+            current_start = _timeline_seconds(segment.get("start"))
+            if (len(window) >= 8 or
+                    (first_start is not None and current_start is not None
+                     and current_start - first_start > 90)):
                 classify_window(window)
                 window = []
         window.append(index)
@@ -445,36 +554,67 @@ def _generate_json(llm, prompt, max_new_tokens):
             if attempt == 2:
                 raise
 
-def llm_understand(lines, esp32, date):
+
+def _is_cuda_oom(error, torch):
+    oom_type = getattr(torch.cuda, "OutOfMemoryError", ())
+    if oom_type and isinstance(error, oom_type):
+        return True
+    message = str(error).lower()
+    return "cuda out of memory" in message or "cuda error: out of memory" in message
+
+
+def llm_understand(lines, esp32, date, tier="daily"):
     import os
     import torch
-    model_name = os.environ.get("VJ_SUMMARY_MODEL", SUMMARY_MODEL)
+    model_name = (
+        os.environ.get("VJ_SUMMARY_MODEL", DAILY_SUMMARY_MODEL)
+        if tier == "daily" else WEEKLY_SUMMARY_MODEL
+    )
+    if tier not in ("daily", "weekly"):
+        raise ValueError(f"Unknown summary tier: {tier}")
     try:
         return _llm_understand_with_model(lines, esp32, date, model_name)
     except Exception as ex:
-        if model_name == SUMMARY_FALLBACK_MODEL:
+        if model_name == SUMMARY_FALLBACK_MODEL or not _is_cuda_oom(ex, torch):
             raise
-        print(f"{model_name} failed; retrying with {SUMMARY_FALLBACK_MODEL}: {ex}",
+        print(f"{model_name} hit CUDA OOM; retrying with {SUMMARY_FALLBACK_MODEL}: {ex}",
               file=sys.stderr)
-        torch.cuda.empty_cache()
+        _release_cuda_memory(torch)
         return _llm_understand_with_model(lines, esp32, date, SUMMARY_FALLBACK_MODEL)
 
 
-def _llm_understand_with_model(lines, esp32, date, model_name):
+def _load_summary_pipeline(model_name):
     from transformers import pipeline
     import torch
-    from transformers import BitsAndBytesConfig
-    quantization = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_compute_dtype=torch.float16,
+
+    model_kwargs = {}
+    if model_name == WEEKLY_SUMMARY_MODEL:
+        from transformers import AwqConfig
+        model_kwargs["quantization_config"] = AwqConfig(
+            bits=4, group_size=128, zero_point=True, version="gemm",
+            modules_to_not_convert=[],
+        )
+    elif model_name == SUMMARY_FALLBACK_MODEL:
+        from transformers import BitsAndBytesConfig
+        model_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch.float16,
+        )
+    return pipeline(
+        "text-generation", model=model_name, device_map="auto",
+        torch_dtype=torch.float16, model_kwargs=model_kwargs,
     )
-    if model_name == SUMMARY_FALLBACK_MODEL:
-        llm = pipeline("text-generation", model=model_name,
-                       device_map="auto", torch_dtype=torch.float16,
-                       model_kwargs={"quantization_config": quantization})
-    else:
-        llm = pipeline("text-generation", model=model_name,
-                       device_map="auto", torch_dtype=torch.float16)
+
+
+def _llm_understand_with_model(lines, esp32, date, model_name, prompt_override=None):
+    # Native AWQ and bnb quantization are selected in _load_summary_pipeline.
+    llm = _load_summary_pipeline(model_name)
+    if prompt_override is not None:
+        result = parse_llm_output(json.dumps(
+            _generate_json(llm, prompt_override, max_new_tokens=4000),
+            ensure_ascii=False))
+        result["summary_model"] = model_name
+        return result
     corrections, reports = [], []
     for batch in _transcript_batches(lines):
         prompt = (
@@ -518,13 +658,49 @@ def _llm_understand_with_model(lines, esp32, date, model_name):
         + '\nReturn ONLY valid JSON with keys: summary (string), llm_output '
           "(detailed timeline string), cigarette_count (int), sleep_start, "
           "sleep_end, events [{ts,type,detail}], corrected_segments []. "
-          "Cigarette = MQ2 delta>=70 sustained; sleep = dark + no motion.")
+          "Cigarette = MQ2 peak delta>=55 and 60s rolling mean>=45 for 30s "
+          "(no sample gap>90s), then rolling mean<35 for 30s, with 7min "
+          "refractory; sleep = dark + no motion.")
     result = parse_llm_output(json.dumps(_generate_json(llm, prompt, max_new_tokens=3000),
                                          ensure_ascii=False))
     result["corrected_segments"] = corrections + result["corrected_segments"]
     result["cigarette_count"] = len(esp32.get("cigarettes", []))
     result["summary_model"] = model_name
     return result
+
+
+def build_weekly_report_input(days):
+    """Build grounded weekly input from daily summaries, stats, and source citations."""
+    normalized = []
+    for day in days:
+        normalized.append({
+            "date": day.get("date"),
+            "summary": day.get("summary"),
+            "speaker_stats": day.get("speaker_stats", day.get("speakers", [])),
+            "citations": day.get("citations", day.get("summary_citations", [])),
+        })
+    return {
+        "days": normalized,
+        "prompt": (
+            "Write a weekly voice-journal report from only the daily summaries, "
+            "speaker statistics, and cited transcript segments supplied below. "
+            "Every factual claim must cite one or more supplied citation ids. "
+            "Abstain when evidence is unknown or insufficient. Never infer facts "
+            "from media; media was excluded. Do not invent missing days, speakers, "
+            "events, or trends. Return valid JSON with summary, highlights, "
+            "speaker_changes, and citations.\n"
+            + json.dumps(normalized, ensure_ascii=False)
+        ),
+    }
+
+
+def weekly_report(days):
+    report_input = build_weekly_report_input(days)
+    return _llm_understand_with_model(
+        [], {}, "weekly", WEEKLY_SUMMARY_MODEL,
+        prompt_override=report_input["prompt"],
+    )
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -539,7 +715,30 @@ def main():
         datetime.strptime(a.date, "%Y-%m-%d")
     except ValueError:
         ap.error("--date must be YYYY-MM-DD")
-    lines, lang = transcribe(a.audio)
+    try:
+        from .media_gate import classify_audio_file, gate_segments_before_asr
+    except ImportError:
+        from pipeline.media_gate import classify_audio_file, gate_segments_before_asr
+    audio_classification = classify_audio_file(a.audio)
+    pre_asr_audit = []
+    if audio_classification and audio_classification["decision"] == "exclude":
+        try:
+            import soundfile as sf
+            audio_duration = sf.info(a.audio).duration
+        except (ImportError, OSError):
+            audio_duration = None
+        pre_asr_audit.append({
+            "start": 0, "end": audio_duration, "text": "",
+            "speaker": "Media/Noise", "source_type": "media",
+            "reason": audio_classification["reason"],
+            "confidence": audio_classification["confidence"],
+            "stage": "pre_asr",
+        })
+        lines, lang = [], "unknown"
+    else:
+        lines, lang = transcribe(a.audio)
+        # Preserve a single gate path for any future feature-bearing audio chunks.
+        lines, pre_asr_audit = gate_segments_before_asr(lines)
     with open(a.diarization) as f:
         turns = json.load(f).get("turns", [])
     lines = merge_speakers(lines, turns)
@@ -548,12 +747,16 @@ def main():
     else:
         classify_and_filter_media = remove_media_segments
     lines, media_audit = classify_and_filter_media(lines)
+    for item in media_audit:
+        item["stage"] = "post_asr"
+        item.setdefault("source_type", "media")
+    media_audit = pre_asr_audit + media_audit
     for line in lines:
         line["source_type"] = "speech"
     with open(a.esp32) as f:
         esp32 = json.load(f)
     if lines:
-        result = llm_understand(lines, esp32, a.date)
+        result = llm_understand(lines, esp32, a.date, tier="daily")
     else:
         result = {
             "summary": "",
@@ -612,10 +815,17 @@ def main():
     summary_model = result.pop("summary_model", "not run (no retained speech)")
     result.update({"date": a.date, "language": lang, "segments": lines,
                    "media_audit": media_audit,
+                   "media_excluded_count": len(media_audit),
+                   "media_gate": {
+                       "pre_asr_excluded_count": len(pre_asr_audit),
+                       "post_asr_excluded_count": len(media_audit) - len(pre_asr_audit),
+                       "classifier_enabled": audio_classification is not None,
+                   },
                    "esp32": esp32, "model": {
-                       "transcription": HINDI_ASR_MODEL if any(
+                       "transcription": f"faster-whisper/{WHISPER_FALLBACK_MODEL}" +
+                       (f" + {HINDI_ASR_MODEL}" if any(
                            line.get("asr_model") == HINDI_ASR_MODEL for line in lines
-                       ) else f"faster-whisper/{WHISPER_FALLBACK_MODEL}",
+                       ) else ""),
                        "summarization": summary_model}})
     with open(a.out, "w") as f:
         json.dump(result, f, ensure_ascii=False, indent=1)

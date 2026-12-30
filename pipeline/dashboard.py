@@ -174,14 +174,55 @@ def data(selected_date=None):
     media = [dict(row) for row in connection.execute(
         "SELECT * FROM media_audit WHERE date=? ORDER BY start_ts,id", (selected_date,)
     )]
+    media_stage_counts = {}
+    for item in media:
+        stage = item.get("stage") or "post_asr"
+        media_stage_counts[stage] = media_stage_counts.get(stage, 0) + 1
     speakers = [dict(row) for row in connection.execute("SELECT * FROM speakers")]
     names = {row["label"]: row["name"] for row in speakers if row["name"]}
     daily = [dict(row) for row in connection.execute(
         "SELECT * FROM speaker_daily WHERE date=? ORDER BY speaker", (selected_date,)
     )]
+    total_speaking_seconds = sum(float(item.get("speaking_time_seconds") or 0) for item in daily)
+    speaker_stats = [{
+        "speaker": item["speaker"],
+        "speaking_seconds": float(item.get("speaking_time_seconds") or 0),
+        "segment_count": int(item.get("segment_count") or 0),
+        "share": (
+            float(item.get("speaking_time_seconds") or 0) / total_speaking_seconds
+            if total_speaking_seconds else 0.0
+        ),
+    } for item in daily]
+    try:
+        from .enrollment import enrollment_status
+        enrollments = enrollment_status()
+    except (OSError, ValueError, TypeError):
+        enrollments = [{
+            "name": name, "enrolled": False, "seconds": 0.0,
+            "target_seconds": 90, "complete": False,
+        } for name in ("Shreyansh", "Shivangi")]
+    metrics = {"status": "not_run"}
+    for metrics_path in (Path(__file__).resolve().parents[1] / "eval/golden/metrics.json",
+                         Path(DATA) / "golden_metrics.json"):
+        if metrics_path.is_file():
+            try:
+                metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+                metrics.setdefault("status", "available")
+            except (OSError, json.JSONDecodeError):
+                metrics = {"status": "not_run"}
+            break
     aliases = _speaker_aliases(weekly_report(connection, selected_date), names)
     display_names = {**aliases, **names}
     summary = json.loads(day["summary_json"]) if day and day["summary_json"] else None
+    confidences = [
+        float(segment["confidence"]) for segment in segments
+        if segment.get("confidence") is not None
+    ]
+    day_data = dict(day) if day else {}
+    day_data["asr_confidence"] = (
+        sum(confidences) / len(confidences) if confidences else None
+    )
+    day_data["asr_confidence_count"] = len(confidences)
     for segment in segments:
         segment["speaker_id"] = segment.get("speaker")
         segment["speaker"] = display_speaker(segment.get("speaker"), display_names)
@@ -196,12 +237,17 @@ def data(selected_date=None):
             citation["speaker"] = display_speaker(citation.get("speaker"), display_names)
     return {
         "date": selected_date,
-        "day": dict(day) if day else {},
+        "day": day_data,
         "summary": summary,
         "days": days,
         "segments": segments,
         "events": events,
         "media": media,
+        "media_excluded_count": len(media),
+        "media_excluded_by_stage": media_stage_counts,
+        "enrollment": enrollments,
+        "speaker_stats": speaker_stats,
+        "metrics": metrics,
         "speaker_names": names,
         "speaker_aliases": aliases,
         "speaker_daily": daily,
@@ -318,7 +364,7 @@ class H(BaseHTTPRequestHandler):
 :root{font:15px/1.5 Inter,ui-sans-serif,system-ui,sans-serif;color:#e8edf7;background:#0b1020;--panel:#131b2e;--edge:#28344b;--muted:#9aa8be;--accent:#8ba9ff;--green:#69d7ad}
 *{box-sizing:border-box}body{margin:0}button,input,select{font:inherit;color:inherit}button,.button{background:#202d47;border:1px solid #334463;border-radius:10px;padding:9px 13px;cursor:pointer}button:hover{border-color:var(--accent)}input,select{background:#0d1527;border:1px solid var(--edge);border-radius:9px;padding:10px}
 .wrap{max-width:1450px;margin:auto;padding:26px 24px}.top{display:flex;justify-content:space-between;align-items:center;gap:15px;margin-bottom:20px}.brand{display:flex;align-items:center;gap:12px}.mark{width:42px;height:42px;border-radius:13px;background:linear-gradient(145deg,#8ba9ff,#60d5b2);display:grid;place-items:center;color:#0b1020;font-size:23px;font-weight:800}.brand h1{font-size:21px;margin:0}.sub{color:var(--muted);font-size:13px}.top-controls{display:flex;gap:8px;align-items:center}
-.stats{display:grid;grid-template-columns:repeat(4,minmax(120px,1fr));gap:12px;margin:16px 0}.card,.panel{background:var(--panel);border:1px solid var(--edge);border-radius:15px}.stat{padding:14px 16px}.stat strong{font-size:24px;display:block}.stat span,.muted{color:var(--muted);font-size:13px}
+.stats{display:grid;grid-template-columns:repeat(5,minmax(120px,1fr));gap:12px;margin:16px 0}.card,.panel{background:var(--panel);border:1px solid var(--edge);border-radius:15px}.stat{padding:14px 16px}.stat strong{font-size:24px;display:block}.stat span,.muted{color:var(--muted);font-size:13px}
 .layout{display:grid;grid-template-columns:minmax(290px,380px) minmax(0,1fr);gap:16px;align-items:start}.left{position:sticky;top:14px}.panel{padding:17px;margin-bottom:14px}.panel h2{margin:0 0 12px;font-size:16px}.recordings{max-height:300px;overflow:auto;display:grid;gap:7px}.recording{display:flex;flex-direction:column;text-align:left;width:100%;background:#0e1729}.recording.selected{border-color:var(--accent);box-shadow:0 0 0 1px #8ba9ff44}.recording small{color:var(--muted)}audio{width:100%;margin-top:7px}.playing{color:var(--green);font-size:12px;min-height:20px}
 .summary{border-left:3px solid var(--green);padding:3px 0 3px 12px}.summary p{margin:4px 0}.citations{color:var(--muted);font-size:12px}.events{display:grid;gap:7px}.event{padding:9px 10px;background:#0e1729;border-radius:9px}.event b{color:#ffd27b}.speakers{display:grid;gap:9px}.speaker-row{padding:10px;background:#0e1729;border-radius:10px}.speaker-head{display:flex;justify-content:space-between;gap:10px}.pill{border:1px solid var(--edge);border-radius:99px;padding:2px 8px;color:var(--muted);font-size:12px}.metrics{color:var(--muted);font-size:12px;margin-top:5px}.form{display:flex;gap:7px;margin-top:10px}.form input{min-width:0;width:100%}
 .transcript-head{display:flex;justify-content:space-between;align-items:center;gap:10px}.transcript{height:min(75vh,850px);overflow:auto;padding-right:4px}.line{padding:12px 13px;margin:7px 0;border-radius:11px;background:#0e1729;border:1px solid transparent;cursor:pointer}.line:hover{border-color:#526b97}.line.active{background:#1b2b47;border-color:var(--accent);box-shadow:inset 3px 0 var(--accent)}.line time{font-variant-numeric:tabular-nums;color:var(--muted);font-size:12px}.line p{margin:5px 0 0}.chip{font-weight:650;font-size:12px}.search-results{display:grid;gap:8px;margin-top:10px}.search-result{padding:9px;background:#0e1729;border-radius:9px}.empty{color:var(--muted);padding:20px;text-align:center}.toggle{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}.toggle input{accent-color:var(--accent)}.foot{color:var(--muted);font-size:12px;text-align:center;padding:18px}
@@ -327,10 +373,11 @@ class H(BaseHTTPRequestHandler):
 </style></head><body><main class="wrap">
 <header class="top"><div class="brand"><div class="mark">♫</div><div><h1>Voice Journal</h1><div class="sub">Private recordings · dates and times shown in IST</div></div></div>
 <div class="top-controls"><label class="sub" for="day">Journal date</label><select id="day"></select><button id="refresh">Refresh</button></div></header>
-<div class="stats"><div class="card stat"><strong id="cigarettes">—</strong><span>Cigarettes · room sensor</span></div><div class="card stat"><strong id="speech-count">—</strong><span>Conversation segments</span></div><div class="card stat"><strong id="media-count">—</strong><span>Background media excluded</span></div><div class="card stat"><strong id="speaker-count">—</strong><span>Speakers / guests</span></div></div>
+<div class="stats"><div class="card stat"><strong id="cigarettes">—</strong><span>Cigarettes · room sensor</span></div><div class="card stat"><strong id="speech-count">—</strong><span>Conversation segments</span></div><div class="card stat"><strong id="media-count">—</strong><span>Background media excluded</span></div><div class="card stat"><strong id="speaker-count">—</strong><span>Speakers / guests</span></div><div class="card stat"><strong id="asr-confidence">—</strong><span>Mean ASR confidence</span></div></div>
 <div class="layout"><aside class="left">
 <section class="panel"><h2>Recordings</h2><div id="recordings" class="recordings"></div><audio id="player" controls preload="metadata"></audio><div id="playback-time" class="playing">Choose a recording to play</div></section>
 <section class="panel"><h2>Daily summary</h2><div id="summary" class="summary"></div></section>
+<section class="panel"><h2>Models &amp; quality</h2><div id="model-quality" class="metrics"></div></section>
 <section class="panel"><h2>Events</h2><div id="events" class="events"></div></section>
 <section class="panel"><h2>Speaker insights</h2><div id="speakers" class="speakers"></div></section>
 <section class="panel"><h2>Find in journal</h2><form id="search-form"><input id="search-query" placeholder="Search transcript"><button>Search</button></form><div id="search-results" class="search-results"></div></section>
@@ -347,9 +394,9 @@ function segmentTime(row){return row.start_ts||row.start||"";}
 function toMillis(value){if(value===null||value===undefined)return null;if(typeof value==="number")return value*1000;let d=new Date(value);return Number.isNaN(d.getTime())?null:d.getTime();}
 async function loadDays(){const response=await fetch("/api/status");state=await response.json();const select=$("day");select.innerHTML="";for(const day of state.days){const option=document.createElement("option");option.value=day.date;option.textContent=day.date;select.append(option);}if(state.date&&!state.days.some(x=>x.date===state.date)){const option=document.createElement("option");option.value=state.date;option.textContent=state.date;select.prepend(option);}select.value=state.date;await loadDate(state.date);}
 async function loadDate(day){const response=await fetch("/api/status?date="+encodeURIComponent(day));state=await response.json();render();}
-function render(){const day=state.day||{};rows=state.segments||[];$("transcript-date").textContent=state.date+" · times in IST";$("cigarettes").textContent=day.cigarette_count??0;$("speech-count").textContent=rows.length;$("media-count").textContent=(state.media||[]).length;$("speaker-count").textContent=new Set(rows.map(r=>speakerLabel(r.speaker,r.source_type))).size;
+function render(){const day=state.day||{};rows=state.segments||[];$("transcript-date").textContent=state.date+" · times in IST";$("cigarettes").textContent=day.cigarette_count??0;$("speech-count").textContent=rows.length;$("media-count").textContent=(state.media||[]).length;$("speaker-count").textContent=new Set(rows.map(r=>speakerLabel(r.speaker,r.source_type))).size;$("asr-confidence").textContent=day.asr_confidence==null?"—":`${Math.round(day.asr_confidence*100)}%`;$("model-quality").innerHTML=`ASR: ${escapeText(day.transcription_model||"not recorded")}<br>Summary: ${escapeText(day.summary_model||"not recorded")}<br>${day.asr_confidence_count||0} scored transcript segments; confidence retained from Whisper large-v3.`;
 const summary=state.summary;$("summary").innerHTML=summary?`<p>${escapeText(summary.text)}</p><div class="citations">${(summary.citations||[]).map(c=>`${escapeText(c.id)} · ${escapeText(speakerLabel(c.speaker))} · ${escapeText(ist(c.start))}`).join("<br>")}</div>`:`<p class="muted">No grounded summary available yet.</p>`;
-const events=state.events||[];$("events").innerHTML=events.length?events.map(e=>`<div class="event"><b>${escapeText(e.type||"Event")}</b> · ${escapeText(ist(e.ts))}<div class="muted">${escapeText(e.detail||"")}</div></div>`).join(""):`<div class="muted">No recorded events.</div>`;
+const events=state.events||[];$("events").innerHTML=events.length?events.map(e=>{let detail=safeText(e.detail||"");let confidence="";if(String(e.type).toLowerCase()==="cigarette"){try{const sensor=JSON.parse(detail);if(Number.isFinite(Number(sensor.confidence)))confidence=` · sensor rule score ${Math.round(Number(sensor.confidence)*100)}%`;detail=`Peak delta ${sensor.peak_delta??"?"} · sustained ${Number(sensor.duration_min||0).toFixed(1)} min`;}catch{}}return `<div class="event"><b>${escapeText(e.type||"Event")}</b> · ${escapeText(ist(e.ts))}${escapeText(confidence)}<div class="muted">${escapeText(detail)}</div></div>`}).join(""):`<div class="muted">No recorded events.</div>`;
 const analyses=state.speaker_daily||[];$("speakers").innerHTML=analyses.length?analyses.map(s=>`<div class="speaker-row"><div class="speaker-head"><strong>${escapeText(speakerLabel(s.speaker))}</strong><span class="pill">${escapeText(s.speaking_style||"")}</span></div><div class="metrics">${Number(s.speaking_time_seconds||0).toFixed(0)}s talk · ${s.segment_count||0} turns · ${Number(s.words_per_minute||0).toFixed(0)} words/min<br>Stress estimate ${s.stress_score||0}/100 (${s.stress_count||0} cue turns) · ${escapeText(s.emotion||"neutral")}<br>Emotion cues: ${escapeText(Object.entries(JSON.parse(s.emotion_distribution||"{}")).map(([k,v])=>`${k} ${v}`).join(", ")||"none detected")}<br>${escapeText(s.analysis_basis||"transcript heuristic estimate")}</div><form class="form" data-label="${escapeText(s.speaker_id||s.speaker)}"><input name="name" placeholder="Rename speaker"><button>Save name</button></form></div>`).join(""):`<div class="muted">No speaker metrics yet.</div>`;
 renderRecordings();renderTranscript();loadWeekly(state.date);}
 function renderRecordings(){const files=state.recordings||[];$("recordings").innerHTML=files.length?files.map(r=>`<button class="recording ${activeRecording?.id===r.id?"selected":""}" data-id="${r.id}">${escapeText(r.name)}<small>${escapeText(ist(r.start,true))} · ${(r.size/1048576).toFixed(1)} MB</small></button>`).join(""):`<div class="empty">No audio files found for this date.</div>`;document.querySelectorAll(".recording").forEach(button=>button.onclick=()=>{activeRecording=files.find(r=>r.id===button.dataset.id);$("player").src=activeRecording.url;$("player").load();$("playback-time").textContent="Ready · "+ist(activeRecording.start,true);renderRecordings();renderTranscript();});}

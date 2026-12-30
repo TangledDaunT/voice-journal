@@ -9,5 +9,6 @@ def transcribe(path):
     turns=diarize(path)["turns"]
     for ln in lines:
         best=max(turns,key=lambda t:min(ln["end"],t["end"])-max(ln["start"],t["start"]),default=None)
-        ln["speaker"]=best["name"] if best else "Speaker ?"
+        overlap=(min(ln["end"],best["end"])-max(ln["start"],best["start"])) if best else 0
+        ln["speaker"]=(best.get("speaker") or best.get("name") or "Unknown") if overlap>0 else "Unknown"
     return {"file":str(path),"lines":lines,"turns":turns}

@@ -38,11 +38,12 @@ def chunk_segments(segments, max_chars=800):
         text = (s.get("corrected_text") or s.get("text") or "").strip()
         if not text:
             continue
-        if cur is None or cur["speaker"] != s.get("speaker", "Speaker ?") or len(cur["text"]) + len(text) > max_chars:
+        speaker = s.get("speaker") or "Unknown"
+        if cur is None or cur["speaker"] != speaker or len(cur["text"]) + len(text) > max_chars:
             if cur:
                 chunks.append(cur)
             cur = {"start": s.get("start"), "end": s.get("end"),
-                   "speaker": s.get("speaker", "Speaker ?"), "text": text}
+                   "speaker": speaker, "text": text}
         else:
             cur["text"] += " " + text
             cur["end"] = s.get("end")

@@ -1,11 +1,13 @@
 """Local diarization: pyannote segmentation + ERes2Net embeddings via sherpa-onnx (CPU, i3-feasible)."""
 import json
-import numpy as np, soundfile as sf
-import sherpa_onnx
+import numpy as np
 from .config import MODELS
-from .speakers import match_or_add, merge_cluster_ids
+from .enrollment import load_enrollment
+from .speaker_prior import assign_clusters
 
 def _diarizer(num_speakers=-1, threshold=0.65):
+    import sherpa_onnx
+
     cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
         segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
             num_threads=4,
@@ -17,6 +19,8 @@ def _diarizer(num_speakers=-1, threshold=0.65):
         min_duration_on=0.3, min_duration_off=0.5)
     return sherpa_onnx.OfflineSpeakerDiarization(cfg)
 def _embedding(audio, sr):
+    import sherpa_onnx
+
     cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(MODELS / "embedding.onnx"), num_threads=4)
     ex = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
     stream = ex.create_stream()
@@ -24,6 +28,8 @@ def _embedding(audio, sr):
     stream.input_finished()
     return np.array(ex.compute(stream))
 def diarize(path):
+    import soundfile as sf
+
     x, sr = sf.read(path); x = x.astype(np.float32)
     if x.ndim > 1: x = x.mean(axis=1)
     result = _diarizer().process(x).sort_by_start_time()
@@ -42,26 +48,13 @@ def diarize(path):
         ]
         if parts and sum(len(part) for part in parts) >= sr:
             embeddings[cluster] = _embedding(np.concatenate(parts)[:sr * 30], sr)
-    cluster_map = merge_cluster_ids(embeddings, durations)
-    grouped = {}
-    for cluster, representative in cluster_map.items():
-        if representative is not None:
-            grouped.setdefault(representative, []).append(cluster)
-    identity = {}
-    for representative, members in grouped.items():
-        weights = np.array([durations[c] for c in members], dtype=np.float64)
-        vectors = np.stack([embeddings[c] for c in members])
-        emb = np.average(vectors, axis=0, weights=weights)
-        sid, name, sim = match_or_add(emb.tolist(), threshold=0.62)
-        for cluster in members:
-            identity[cluster] = {
-                "speaker": sid, "name": name, "match_similarity": round(sim, 3),
-                "merged_cluster": representative,
-            }
+    enrolled = list(load_enrollment()["people"].values())
+    identity = assign_clusters(embeddings, durations, enrolled)
     for t in turns:
-        t.update(identity.get(
-            t["cluster"], {"speaker": "Unknown", "name": "Unknown", "merged_cluster": None}
-        ))
+        t.update(identity.get(t["cluster"], {
+            "speaker": "Media/Noise", "name": "Media/Noise",
+            "kind": "media_noise", "match_similarity": None,
+        }))
     return {"file": str(path), "turns": turns, "speakers": identity}
 if __name__ == "__main__":
     import sys; print(json.dumps(diarize(sys.argv[1]), indent=1))
