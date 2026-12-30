@@ -1,0 +1,9 @@
+[Unit]
+Description=Voice Journal Dashboard
+After=network.target
+[Service]
+WorkingDirectory=%h/voice-journal
+ExecStart=/usr/bin/python3 -m pipeline.dashboard
+Restart=always
+[Install]
+WantedBy=default.target

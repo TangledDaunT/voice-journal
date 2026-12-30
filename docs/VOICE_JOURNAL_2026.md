@@ -16,3 +16,11 @@ Architecture decision: **hybrid local + Colab**.
 - Sleep: dark (ch0<=2) + no motion >=45min.
 Parameters tracked: sleep/wake, cigarettes (time/duration/peak/clear-up), presence,
 conversation time/topics, speakers present, light usage, air-quality trend.
+
+
+## Dashboard and database (2026-12-30)
+- Dashboard: http://192.168.1.28:8896/ and http://100.99.161.57:8896/ (HP local network / Tailscale), systemd user service voice-journal-dashboard.
+- DB: ~/voice-journal-data/voice_journal.db tables days, segments, events, speakers, recordings. Speaker rename in dashboard persists label to name (Shreyansh/Shivangi later).
+- Colab flow: cleaned audio + ESP32 events JSON go to Google Colab, pipeline/colab_pipeline.py runs Whisper large-v3 + Qwen2.5-7B, result JSON imported with pipeline.db.import_colab_result into DB, dashboard shows it.
+- Cleaned audio to personal Drive shreyanshmishra2810@gmail.com via rclone remote gdrive-personal, raw deleted only after size verify. Blocker: that remote still needs user authorisation on HP.
+- Open questions: Colab account/auth method to automate, Drive authorisation, speaker naming once diarization labels seen, retention period for cleaned audio.
