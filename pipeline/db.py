@@ -1,5 +1,6 @@
 import os,sqlite3,json
 from pathlib import Path
+from .analytics import analyze_speakers
 DB=Path(os.environ.get("VOICE_JOURNAL_DB",Path.home()/"voice-journal-data/voice_journal.db"))
 def conn():
  DB.parent.mkdir(parents=True,exist_ok=True); c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
@@ -10,6 +11,12 @@ def init_db():
  CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,date TEXT,ts TEXT,type TEXT,detail TEXT);
  CREATE TABLE IF NOT EXISTS speakers(label TEXT PRIMARY KEY,name TEXT);
  CREATE TABLE IF NOT EXISTS recordings(id INTEGER PRIMARY KEY,date TEXT,path TEXT,kind TEXT,status TEXT);
+ CREATE TABLE IF NOT EXISTS speaker_daily(date TEXT NOT NULL,speaker TEXT NOT NULL,
+  speaking_time_seconds REAL NOT NULL,stress_level TEXT NOT NULL,emotion TEXT NOT NULL,
+  speaking_style TEXT NOT NULL,segment_count INTEGER NOT NULL,PRIMARY KEY(date,speaker));
+ CREATE TABLE IF NOT EXISTS media_audit(id INTEGER PRIMARY KEY,date TEXT NOT NULL,
+  start_ts TEXT,end_ts TEXT,speaker TEXT,text TEXT NOT NULL,reason TEXT NOT NULL,
+  confidence REAL NOT NULL);
  """); c.commit(); return c
 def upsert_day(date,**kw):
  c=init_db(); c.execute("INSERT OR IGNORE INTO days(date) VALUES(?)",(date,))
@@ -31,10 +38,22 @@ def import_colab_result(path):
             (date,d.get("llm_output"),d.get("summary"),d.get("cigarette_count",0),d.get("sleep_start"),d.get("sleep_end")))
   c.execute("DELETE FROM segments WHERE date=?",(date,))
   c.execute("DELETE FROM events WHERE date=?",(date,))
+  c.execute("DELETE FROM speaker_daily WHERE date=?",(date,))
+  c.execute("DELETE FROM media_audit WHERE date=?",(date,))
   c.executemany("INSERT INTO segments(date,start_ts,end_ts,speaker,text,corrected_text,source) VALUES(?,?,?,?,?,?,?)",
                 [(date,str(s.get("recorded_start") or s.get("start")),str(s.get("recorded_end") or s.get("end")),s.get("speaker","Speaker 1"),s.get("text",""),s.get("corrected_text"),"colab") for s in d.get("segments",[])])
   c.executemany("INSERT INTO events(date,ts,type,detail) VALUES(?,?,?,?)",
                 [(date,e.get("ts"),e.get("type"),e.get("detail","")) for e in d.get("events",[])])
+  analyses = analyze_speakers(d.get("segments", []), date)
+  c.executemany(
+   "INSERT INTO speaker_daily(date,speaker,speaking_time_seconds,stress_level,emotion,speaking_style,segment_count) "
+   "VALUES(?,?,?,?,?,?,?)",
+   [(a["date"],a["speaker"],a["speaking_time_seconds"],a["stress_level"],a["emotion"],
+     a["speaking_style"],a["segment_count"]) for a in analyses])
+  c.executemany(
+   "INSERT INTO media_audit(date,start_ts,end_ts,speaker,text,reason,confidence) VALUES(?,?,?,?,?,?,?)",
+   [(date,str(m.get("start")),str(m.get("end")),m.get("speaker"),m.get("text",""),
+     m.get("reason","unspecified"),m.get("confidence",0.0)) for m in d.get("media_audit",[])])
  # embed transcript chunks into local vector store for semantic search
  try:
   from .embeddings import store_embeddings

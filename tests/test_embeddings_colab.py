@@ -1,7 +1,9 @@
 import json, sqlite3
 import pytest
 from pipeline.embeddings import embed, chunk_segments, store_embeddings, search
-from pipeline.colab_pipeline import map_recording_times, merge_speakers, parse_llm_output
+from pipeline.colab_pipeline import (
+    _transcript_batches, map_recording_times, merge_speakers, parse_llm_output,
+)
 from pipeline.drive_upload import remote_ready
 
 def test_hash_embedding_deterministic():
@@ -21,7 +23,22 @@ def test_merge_speakers_by_overlap():
     turns = [{"start": 0, "end": 12, "speaker": "Speaker 1", "name": "Shreyansh"},
              {"start": 18, "end": 32, "speaker": "Speaker 2", "name": None}]
     out = merge_speakers(lines, turns)
-    assert out[0]["speaker"] == "Shreyansh" and out[1]["speaker"] == "Speaker 2"
+    assert out[0]["speaker"] == "Speaker 1"
+    assert out[0]["speaker_name"] == "Shreyansh"
+    assert out[1]["speaker"] == "Speaker 2"
+
+def test_merge_speakers_does_not_assign_identity_without_overlap():
+    lines = [{"start": 10, "end": 12, "text": "unmatched"}]
+    turns = [{"start": 0, "end": 2, "speaker": "Speaker 1", "name": "Shreyansh"}]
+    assert merge_speakers(lines, turns)[0]["speaker"] == "Speaker ?"
+
+def test_transcript_batches_keep_all_segments_with_bounded_payloads():
+    lines = [{"start": i, "end": i + 1, "speaker": "Speaker 1", "text": "x" * 20}
+             for i in range(8)]
+    batches = _transcript_batches(lines, max_chars=100)
+    assert len(batches) > 1
+    assert [item["start"] for batch in batches for item in batch] == list(range(8))
+    assert all(sum(len(json.dumps(item)) for item in batch) <= 100 for batch in batches)
 
 def test_llm_output_must_be_valid_structured_result():
     result = {"summary": "ok", "llm_output": "details", "cigarette_count": 0,
@@ -34,6 +51,18 @@ def test_llm_output_must_be_valid_structured_result():
         assert "invalid structured JSON" in str(exc)
     else:
         raise AssertionError("invalid LLM output must fail explicitly")
+
+def test_llm_output_rejects_non_string_summaries_and_non_object_events():
+    result = {"summary": 42, "llm_output": "details", "cigarette_count": 0,
+              "sleep_start": None, "sleep_end": None, "events": [],
+              "corrected_segments": []}
+    with pytest.raises(ValueError, match="invalid field types"):
+        parse_llm_output(json.dumps(result))
+
+    result["summary"] = "ok"
+    result["events"] = ["not an event object"]
+    with pytest.raises(ValueError, match="events must be objects"):
+        parse_llm_output(json.dumps(result))
 
 def test_timestamp_map_restores_recording_time():
     lines = [{"start": 2.0, "end": 4.0}]

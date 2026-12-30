@@ -44,6 +44,7 @@ dependencies = [
     "pyrnnoise>=0.4.3",
     "psutil>=5.9.0",
     "resemblyzer>=0.1.4,<0.2.0",
+    "sentence-transformers>=2.6.0",
 ]
 
 [project.optional-dependencies]
