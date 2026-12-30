@@ -155,6 +155,33 @@ def test_media_context_excludes_dinosaur_narration_across_speakers_and_keeps_hin
     assert {item["reason"] for item in audit} == {"documentary topic narration"}
 
 
+def test_dinosaur_media_detection_keeps_context_across_long_segment_packs():
+    lines = [
+        {"start": index * 6, "end": index * 6 + 5, "speaker": "Unknown",
+         "text": text}
+        for index, text in enumerate([
+            "They crossed the valley before sunrise each day.",
+            "The landscape stretched toward the distant hills.",
+            "Every season brought a new change to the region.",
+            "The animals moved quietly through the open terrain.",
+            "Their path continued beyond the edge of the forest.",
+            "The climate shifted as the years passed.",
+            "Dinosaurs roamed across the ancient earth in herds.",
+            "Large predators hunted smaller animals for survival.",
+            "Fossils reveal how species evolved over millions of years.",
+            "The creatures vanished after a dramatic extinction.",
+            "Paleontologists study bones uncovered in the rock.",
+            "Tyrannosaurus tracked prey across the prehistoric plains.",
+        ])
+    ]
+
+    kept, audit = remove_media_segments(lines)
+
+    assert kept == []
+    assert len(audit) == len(lines)
+    assert {item["reason"] for item in audit} == {"documentary topic narration"}
+
+
 def test_analysis_aliases_prioritize_two_regular_speakers():
     speakers = [
         {"speaker": "Speaker 5", "regular_or_guest": "regular",

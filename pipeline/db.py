@@ -2,6 +2,7 @@ import os,sqlite3,json
 from collections import defaultdict
 from pathlib import Path
 from .analytics import analyze_speakers
+from .config import DATA
 from .colab_pipeline import merge_speakers, map_recording_times
 from .media import remove_media_segments
 from .time_utils import format_ist
@@ -71,7 +72,9 @@ def _event_count(events, fallback=0):
 def _sensor_events(data):
  sensor=data.get("esp32") or {}
  result=[]
- for event_type,key in (("cigarette","cigarettes"),("likely_sleep","sleep")):
+ for event_type,key in (("cigarette","cigarettes"),
+                        ("cigarette_near_miss","cigarette_near_misses"),
+                        ("likely_sleep","sleep")):
   for event in sensor.get(key,[]) or []:
    timestamp=event.get("start_iso") or event.get("end_iso")
    if timestamp:
@@ -287,6 +290,18 @@ def _prepare_import_data(data, diarization, manifest):
   map_recording_times(existing_audit, manifest.get("timestamp_map", []))
 
  segments, detected_audit = remove_media_segments(segments)
+ if manifest and manifest.get("date"):
+  from .enrollment import load_enrollment
+  from .speaker_prior import identify_after_media
+  from .speakers import load_cluster_profiles
+  cluster_profiles = load_cluster_profiles(
+   manifest["date"], root=DATA / "speaker-clusters"
+  )
+  if cluster_profiles and any(segment.get("cluster_id") for segment in segments):
+   identify_after_media(
+    segments, cluster_profiles,
+    list(load_enrollment()["people"].values()), manifest["date"],
+   )
  _cap_speakers(segments)
  media_audit = []
  seen = set()

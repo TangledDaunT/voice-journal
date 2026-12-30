@@ -27,15 +27,10 @@ def display_speaker(label, names=None, source_type="speech"):
     names = names or {}
     if names.get(label):
         return names[label]
-    defaults = {"Speaker 1": "Shreyansh", "Speaker 2": "Shivangi"}
-    if label in defaults:
-        return defaults[label]
     match = re.fullmatch(r"Speaker\s+(\d+)", label, re.I)
     if match:
         number = int(match.group(1))
-        return "Guest" if number > 2 else defaults.get(
-            f"Speaker {number}", "Unidentified speaker"
-        )
+        return "Guest" if number > 2 else "Main speaker"
     return label
 
 
@@ -44,14 +39,16 @@ def _speaker_aliases(report, names=None):
     aliases = {}
     rank = analysis_speaker_labels(report.get("speakers", []))
     records = {speaker["speaker"]: speaker for speaker in report.get("speakers", [])}
+    main_number = 0
     guest_number = 0
     for label, alias in rank.items():
         if names.get(label):
             continue
-        if records[label]["regular_or_guest"] == "regular" and alias == "Speaker 1":
-            aliases[label] = "Shreyansh"
-        elif records[label]["regular_or_guest"] == "regular" and alias == "Speaker 2":
-            aliases[label] = "Shivangi"
+        if records[label]["regular_or_guest"] == "regular" and alias in {
+            "Speaker 1", "Speaker 2",
+        }:
+            main_number += 1
+            aliases[label] = f"Main speaker {main_number}"
         else:
             guest_number += 1
             aliases[label] = f"Guest {guest_number}"
@@ -206,8 +203,12 @@ def data(selected_date=None):
                          Path(DATA) / "golden_metrics.json"):
         if metrics_path.is_file():
             try:
-                metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
-                metrics.setdefault("status", "available")
+                loaded_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_metrics, dict):
+                    metrics = loaded_metrics
+                    metrics.setdefault("status", "available")
+                else:
+                    metrics = {"status": "not_run"}
             except (OSError, json.JSONDecodeError):
                 metrics = {"status": "not_run"}
             break
@@ -378,6 +379,7 @@ class H(BaseHTTPRequestHandler):
 <section class="panel"><h2>Recordings</h2><div id="recordings" class="recordings"></div><audio id="player" controls preload="metadata"></audio><div id="playback-time" class="playing">Choose a recording to play</div></section>
 <section class="panel"><h2>Daily summary</h2><div id="summary" class="summary"></div></section>
 <section class="panel"><h2>Models &amp; quality</h2><div id="model-quality" class="metrics"></div></section>
+<section class="panel"><h2>Wearable strategy</h2><div id="wearable-status" class="metrics">Loading local enrollment and golden metrics…</div></section>
 <section class="panel"><h2>Events</h2><div id="events" class="events"></div></section>
 <section class="panel"><h2>Speaker insights</h2><div id="speakers" class="speakers"></div></section>
 <section class="panel"><h2>Find in journal</h2><form id="search-form"><input id="search-query" placeholder="Search transcript"><button>Search</button></form><div id="search-results" class="search-results"></div></section>
@@ -385,18 +387,22 @@ class H(BaseHTTPRequestHandler):
 </aside><section class="panel"><div class="transcript-head"><div><h2 style="margin-bottom:0">Transcript</h2><div class="sub" id="transcript-date"></div></div><label class="toggle"><input id="show-media" type="checkbox"> Show excluded media</label></div><div id="transcript" class="transcript"></div></section></div>
 <div class="foot">Stress and emotion are transcript-based estimates, not clinical measurements. Media is kept out of summaries and search.</div></main>
 <script>
+async function refreshWearableStatus(){const target=document.getElementById("wearable-status");const day=document.getElementById("day").value;try{const response=await fetch("/api/status?date="+encodeURIComponent(day));const data=await response.json();const enrollment=(data.enrollment||[]).map(item=>`${item.name}: ${item.seconds}s / ${item.target_seconds}s${item.complete?" complete":""}`).join(" · ")||"No enrollment status";target.textContent=`${enrollment} · ${data.media_excluded_count||0} media excluded · Golden metrics: ${data.metrics?.status||"not_run"}`;}catch{target.textContent="Wearable status unavailable.";}}
+document.getElementById("day").addEventListener("change",refreshWearableStatus);window.addEventListener("load",()=>setTimeout(refreshWearableStatus,500));
+</script>
+<script>
 const $=id=>document.getElementById(id);let state=null,activeRecording=null,rows=[];
 const safeText=value=>String(value??"");
 function escapeText(value){return safeText(value).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 function ist(value,withDate=false){if(!value)return "Time unavailable";let d;if(typeof value==="number")d=new Date(value*1000);else if(/^\d{2}:\d{2}(:\d{2})?$/.test(String(value))){const p=String(value).split(":");return `${p[0]}:${p[1]} IST`;}else d=new Date(value);if(Number.isNaN(d.getTime()))return safeText(value);return new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",...(withDate?{day:"2-digit",month:"short",year:"numeric"}:{}),hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false}).format(d)+" IST";}
-function speakerLabel(label,source){if(source==="media")return "Background media excluded";const s=safeText(label).trim();if(!s||/^(unknown|speaker \?|unidentified|none)$/i.test(s))return "Unidentified speaker";return state?.speaker_names?.[s]||state?.speaker_aliases?.[s]||({"Speaker 1":"Shreyansh","Speaker 2":"Shivangi"}[s]||(/^Speaker\s+([3-9]\d*)$/i.test(s)?`Guest ${Number(s.match(/\d+/)[0])-2}`:s));}
+function speakerLabel(label,source){if(source==="media")return "Background media excluded";const s=safeText(label).trim();if(!s||/^(unknown|speaker \?|unidentified|none)$/i.test(s))return "Unidentified speaker";return state?.speaker_names?.[s]||state?.speaker_aliases?.[s]||(/^Speaker\s+(\d+)$/i.test(s)?(Number(s.match(/\d+/)[0])<=2?"Main speaker":`Guest ${Number(s.match(/\d+/)[0])-2}`):s);}
 function segmentTime(row){return row.start_ts||row.start||"";}
 function toMillis(value){if(value===null||value===undefined)return null;if(typeof value==="number")return value*1000;let d=new Date(value);return Number.isNaN(d.getTime())?null:d.getTime();}
 async function loadDays(){const response=await fetch("/api/status");state=await response.json();const select=$("day");select.innerHTML="";for(const day of state.days){const option=document.createElement("option");option.value=day.date;option.textContent=day.date;select.append(option);}if(state.date&&!state.days.some(x=>x.date===state.date)){const option=document.createElement("option");option.value=state.date;option.textContent=state.date;select.prepend(option);}select.value=state.date;await loadDate(state.date);}
 async function loadDate(day){const response=await fetch("/api/status?date="+encodeURIComponent(day));state=await response.json();render();}
 function render(){const day=state.day||{};rows=state.segments||[];$("transcript-date").textContent=state.date+" · times in IST";$("cigarettes").textContent=day.cigarette_count??0;$("speech-count").textContent=rows.length;$("media-count").textContent=(state.media||[]).length;$("speaker-count").textContent=new Set(rows.map(r=>speakerLabel(r.speaker,r.source_type))).size;$("asr-confidence").textContent=day.asr_confidence==null?"—":`${Math.round(day.asr_confidence*100)}%`;$("model-quality").innerHTML=`ASR: ${escapeText(day.transcription_model||"not recorded")}<br>Summary: ${escapeText(day.summary_model||"not recorded")}<br>${day.asr_confidence_count||0} scored transcript segments; confidence retained from Whisper large-v3.`;
 const summary=state.summary;$("summary").innerHTML=summary?`<p>${escapeText(summary.text)}</p><div class="citations">${(summary.citations||[]).map(c=>`${escapeText(c.id)} · ${escapeText(speakerLabel(c.speaker))} · ${escapeText(ist(c.start))}`).join("<br>")}</div>`:`<p class="muted">No grounded summary available yet.</p>`;
-const events=state.events||[];$("events").innerHTML=events.length?events.map(e=>{let detail=safeText(e.detail||"");let confidence="";if(String(e.type).toLowerCase()==="cigarette"){try{const sensor=JSON.parse(detail);if(Number.isFinite(Number(sensor.confidence)))confidence=` · sensor rule score ${Math.round(Number(sensor.confidence)*100)}%`;detail=`Peak delta ${sensor.peak_delta??"?"} · sustained ${Number(sensor.duration_min||0).toFixed(1)} min`;}catch{}}return `<div class="event"><b>${escapeText(e.type||"Event")}</b> · ${escapeText(ist(e.ts))}${escapeText(confidence)}<div class="muted">${escapeText(detail)}</div></div>`}).join(""):`<div class="muted">No recorded events.</div>`;
+const events=state.events||[];$("events").innerHTML=events.length?events.map(e=>{let detail=safeText(e.detail||"");let confidence="";const type=String(e.type).toLowerCase();if(type==="cigarette"||type==="cigarette_near_miss"){try{const sensor=JSON.parse(detail);if(type==="cigarette"){if(Number.isFinite(Number(sensor.confidence)))confidence=` · sensor rule score ${Math.round(Number(sensor.confidence)*100)}%`;detail=`Peak delta ${sensor.peak_delta??"?"} · filtered rise ${sensor.mq_filtered_rise??"?"} · AUC ${sensor.auc_above_25??"?"} · ${sensor.confirmation_rule||"confirmed"} · ${sensor.end_reason||"open"} · ${Number(sensor.duration_min||0).toFixed(1)} min`;}else{detail=`Not counted · peak delta ${sensor.peak_delta??"?"} · filtered rise ${sensor.mq_filtered_rise??"?"} · AUC ${sensor.auc_above_25??"?"} · ${sensor.reason||"near miss"}`;}}catch{}}return `<div class="event"><b>${escapeText(e.type||"Event")}</b> · ${escapeText(ist(e.ts))}${escapeText(confidence)}<div class="muted">${escapeText(detail)}</div></div>`}).join(""):`<div class="muted">No recorded events.</div>`;
 const analyses=state.speaker_daily||[];$("speakers").innerHTML=analyses.length?analyses.map(s=>`<div class="speaker-row"><div class="speaker-head"><strong>${escapeText(speakerLabel(s.speaker))}</strong><span class="pill">${escapeText(s.speaking_style||"")}</span></div><div class="metrics">${Number(s.speaking_time_seconds||0).toFixed(0)}s talk · ${s.segment_count||0} turns · ${Number(s.words_per_minute||0).toFixed(0)} words/min<br>Stress estimate ${s.stress_score||0}/100 (${s.stress_count||0} cue turns) · ${escapeText(s.emotion||"neutral")}<br>Emotion cues: ${escapeText(Object.entries(JSON.parse(s.emotion_distribution||"{}")).map(([k,v])=>`${k} ${v}`).join(", ")||"none detected")}<br>${escapeText(s.analysis_basis||"transcript heuristic estimate")}</div><form class="form" data-label="${escapeText(s.speaker_id||s.speaker)}"><input name="name" placeholder="Rename speaker"><button>Save name</button></form></div>`).join(""):`<div class="muted">No speaker metrics yet.</div>`;
 renderRecordings();renderTranscript();loadWeekly(state.date);}
 function renderRecordings(){const files=state.recordings||[];$("recordings").innerHTML=files.length?files.map(r=>`<button class="recording ${activeRecording?.id===r.id?"selected":""}" data-id="${r.id}">${escapeText(r.name)}<small>${escapeText(ist(r.start,true))} · ${(r.size/1048576).toFixed(1)} MB</small></button>`).join(""):`<div class="empty">No audio files found for this date.</div>`;document.querySelectorAll(".recording").forEach(button=>button.onclick=()=>{activeRecording=files.find(r=>r.id===button.dataset.id);$("player").src=activeRecording.url;$("player").load();$("playback-time").textContent="Ready · "+ist(activeRecording.start,true);renderRecordings();renderTranscript();});}
@@ -416,6 +422,13 @@ $("day").onchange=()=>{activeRecording=null;loadDate($("day").value);};$("refres
         label = fields.get("label", [""])[0].strip()
         name = fields.get("name", [""])[0].strip()
         if label and name:
+            try:
+                from .enrollment import load_enrollment, rename as rename_enrollment
+                if label in load_enrollment()["people"]:
+                    rename_enrollment(label, name)
+            except (OSError, ValueError) as error:
+                self.send_error(400, str(error))
+                return
             set_speaker_name(label, name)
         self.send_response(303)
         self.send_header("Location", "/")

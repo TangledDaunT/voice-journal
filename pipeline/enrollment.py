@@ -1,5 +1,6 @@
 """Local voice enrollment storage and CLI."""
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -51,6 +52,8 @@ def save_enrollment(data):
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             json.dump(data, output, ensure_ascii=False, indent=2)
             output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
         os.replace(temporary, path)
     except BaseException:
         try:
@@ -65,23 +68,42 @@ def enroll(name, embedding, seconds, source="file"):
     seconds = float(seconds)
     if not name or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError("name and positive finite enrollment duration are required")
+    vector = _normalized(embedding)
+    source_path = Path(source)
+    if source_path.is_file():
+        digest = hashlib.sha256()
+        with source_path.open("rb") as source_file:
+            for block in iter(lambda: source_file.read(1024 * 1024), b""):
+                digest.update(block)
+        source_hash = digest.hexdigest()
+    else:
+        payload = json.dumps(
+            [str(source), round(seconds, 3), vector], separators=(",", ":")
+        ).encode("utf-8")
+        source_hash = hashlib.sha256(payload).hexdigest()
+
     record = {
         "name": name,
-        "embedding": _normalized(embedding),
+        "embedding": vector,
         "enrolled_seconds": seconds,
         "source": str(source),
         "updated_at": datetime.now().astimezone().isoformat(),
         "samples": 1,
+        "source_hashes": [source_hash],
+        "role": "enrolled_main" if name in EXPECTED_PEOPLE else "enrolled_guest",
     }
     data = load_enrollment()
     prior = data["people"].get(name)
     if prior and prior.get("embedding"):
+        if source_hash in prior.get("source_hashes", []):
+            return prior
         previous = _normalized(prior["embedding"])
         count = max(1, int(prior.get("samples", 1)))
         vector = _normalized(np.asarray(previous) * count + np.asarray(record["embedding"]))
         record["embedding"] = vector
         record["enrolled_seconds"] += float(prior.get("enrolled_seconds", 0))
         record["samples"] = count + 1
+        record["source_hashes"] = [*prior.get("source_hashes", []), source_hash]
     data["people"][name] = record
     save_enrollment(data)
     return record
@@ -113,6 +135,27 @@ def identify(embedding, threshold=0.62):
     if similarity < threshold:
         return None
     return {"name": name, "similarity": float(similarity)}
+
+
+def identify_main(embedding, threshold=0.62, margin=0.08):
+    """Identify only after both expected household voices have full calibration."""
+    people = load_enrollment()["people"]
+    if any(
+        name not in people
+        or float(people[name].get("enrolled_seconds", 0)) < TARGET_SECONDS
+        for name in EXPECTED_PEOPLE
+    ):
+        return None
+    vector = _normalized(embedding)
+    candidates = sorted(
+        ((cosine_similarity(vector, people[name]["embedding"]), name)
+         for name in EXPECTED_PEOPLE),
+        key=lambda item: (-item[0], item[1]),
+    )
+    best, second = candidates
+    if best[0] < threshold or best[0] - second[0] < margin:
+        return None
+    return {"name": best[1], "similarity": float(best[0])}
 
 
 def rename(old, new):

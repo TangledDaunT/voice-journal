@@ -11,55 +11,167 @@ def test_window():
 def test_last_recording_chunk_stops_at_three():
     assert chunk_seconds(datetime(2026,12,30,2,59,30,tzinfo=IST))==30
     assert chunk_seconds(datetime(2026,12,30,13,0,tzinfo=IST))==3600
-def test_cigarette_detector_uses_rolling_mean_and_lower_confidence_near_threshold():
-    start = datetime(2026, 12, 30, 17, 30, tzinfo=IST).timestamp()
+def _cigarette_rows(start, signal, end=200):
     rows = [
-        {"ts": start + offset, "mq_delta": delta, "mq": 400 + delta}
-        for offset, delta in (
-            [(t, (44, 60, 48, 62, 47, 58)[(t // 10) % 6])
-             for t in range(0, 121, 10)]
-            + [(t, 0) for t in range(130, 251, 10)]
-        )
+        {"ts": start + offset, "mq_delta": 0, "mq": 400,
+         "mq_filtered": 400}
+        for offset in range(-120, 0, 10)
     ]
+    rows.extend(
+        {"ts": start + offset, "mq_delta": signal(offset), "mq": 400 + signal(offset),
+         "mq_filtered": 470 if signal(offset) else 400}
+        for offset in range(0, end + 1, 10)
+    )
+    return rows
 
-    assert cigarettes([row for row in rows if row["ts"] <= start + 160]) == []
-    events = cigarettes(rows)
 
-    assert len(events) == 1
-    assert events[0]["peak_delta"] == 62
-    assert events[0]["confidence"] < 0.7
+def test_cigarette_detector_requires_filtered_rise_two_stage_confirm_and_recovery():
+    from pipeline.esp32_events import _detect_cigarettes
 
-
-def test_cigarette_detector_requires_sustained_mean_peak_and_recovery():
     start = datetime(2026, 12, 30, 17, 30, tzinfo=IST).timestamp()
-    short_burst = [
-        {"ts": start + t, "mq_delta": 60 if t in (0, 10) else 0,
-         "mq": 460 if t in (0, 10) else 400}
-        for t in range(0, 181, 10)
-    ]
-    rows = [{"ts": start + t, "mq_delta": 0, "mq": 400}
-            for t in range(0, 1001, 10)]
-    rows[2] = {"ts": start + 20, "mq_delta": 62, "mq": 462}
-    for t in range(300, 401, 10):
-        rows[t // 10] = {"ts": start + t, "mq_delta": 50, "mq": 450}
+    rows = _cigarette_rows(start, lambda t: 60 if t == 0 else 40 if t <= 90 else 0)
+    found, near_misses = _detect_cigarettes(rows)
 
-    assert cigarettes(short_burst) == []
-    assert cigarettes(rows) == []
+    assert len(found) == 1
+    assert found[0]["start"] == start
+    assert found[0]["confirmation_rule"] == "delta_35_for_90s"
+    assert found[0]["mq_filtered_rise"] == 70
+    assert found[0]["end_reason"] == "delta_below_20_for_60s"
+    assert found[0]["end"] == start + 100
+    assert near_misses == []
+
+
+def test_cigarette_detector_uses_auc_and_logs_near_misses_without_counting():
+    from pipeline.esp32_events import _detect_cigarettes
+
+    start = datetime(2026, 12, 30, 17, 30, tzinfo=IST).timestamp()
+    auc_rows = _cigarette_rows(
+        start, lambda t: 55 if t == 0 else 50 if (t % 40) < 20 and t <= 500 else 30,
+        end=640,
+    )
+    found, near_misses = _detect_cigarettes(auc_rows)
+    assert len(found) == 1
+    assert found[0]["confirmation_rule"] == "auc_above_25"
+    assert found[0]["auc_above_25"] >= 3000
+    assert found[0]["confidence"] == 0.65
+    assert near_misses == []
+
+    spike_rows = _cigarette_rows(start, lambda t: 60 if t == 0 else 0, end=80)
+    found, near_misses = _detect_cigarettes(spike_rows)
+    assert found == []
+    assert len(near_misses) == 1
+    assert near_misses[0]["reason"] == "not_confirmed"
+    assert near_misses[0]["peak_delta"] == 60
+
+
+def test_cigarette_confidence_cap_ends_above_peak_65():
+    from pipeline.esp32_events import _finish_event
+
+    event = {
+        "start": 0,
+        "peak_delta": 65,
+        "auc_above_25": 20_000,
+    }
+    assert _finish_event(event, 60, "test")["confidence"] == 0.65
+
+    event["peak_delta"] = 66
+    assert _finish_event(event, 60, "test")["confidence"] > 0.65
+
+
+def test_cigarette_detector_requires_filtered_rise_and_caps_duration():
+    from pipeline.esp32_events import _detect_cigarettes
+
+    start = datetime(2026, 12, 30, 17, 30, tzinfo=IST).timestamp()
+    unfiltered_rows = _cigarette_rows(
+        start, lambda t: 60 if t == 0 else 50 if t <= 90 else 0
+    )
+    for row in unfiltered_rows:
+        if row["ts"] >= start:
+            row["mq_filtered"] = 405
+    found, near_misses = _detect_cigarettes(unfiltered_rows)
+    assert found == []
+    assert len(near_misses) == 1
+    assert near_misses[0]["reason"] == "not_confirmed"
+
+    capped_rows = _cigarette_rows(
+        start, lambda t: 60 if t == 0 else 50, end=920
+    )
+    found, _ = _detect_cigarettes(capped_rows)
+    assert len(found) == 1
+    assert found[0]["end"] == start + 900
+    assert found[0]["end_reason"] == "duration_cap"
 
 
 def test_cigarette_detector_reads_samples_from_temporary_database(tmp_path, monkeypatch):
     database = tmp_path / "esp32.sqlite"
     connection = sqlite3.connect(database)
-    connection.execute("CREATE TABLE samples (ts REAL, mq_delta REAL, mq REAL)")
+    connection.execute(
+        "CREATE TABLE samples (ts REAL, mq_delta REAL, mq REAL, mq_filtered REAL)"
+    )
     connection.executemany(
-        "INSERT INTO samples VALUES (?, ?, ?)",
-        [(1, 45, 445), (2, 60, 460), (3, 50, 450)],
+        "INSERT INTO samples VALUES (?, ?, ?, ?)",
+        [(1, 45, 445, 400), (2, 60, 460, 470), (3, 50, 450, 470)],
     )
     connection.commit()
     connection.close()
     monkeypatch.setattr("pipeline.esp32_events.ESP_DB", database)
 
     assert [row["mq_delta"] for row in load_samples(1, 3)] == [45, 60, 50]
+
+
+def test_events_for_logs_near_misses_but_counts_only_confirmed_events(
+        tmp_path, monkeypatch):
+    from pipeline.esp32_events import events_for
+
+    database = tmp_path / "esp32.sqlite"
+    connection = sqlite3.connect(database)
+    connection.execute(
+        "CREATE TABLE samples (ts REAL, mq_delta REAL, mq REAL, "
+        "mq_filtered REAL, ch0 REAL, motion INTEGER)"
+    )
+    start = datetime(2026, 12, 30, 17, 30, tzinfo=IST).timestamp()
+    rows = []
+    for offset in range(-120, 901, 10):
+        delta = 60 if offset in (0, 300) else 40 if 310 <= offset <= 390 else 0
+        filtered = 470 if delta else 400
+        rows.append((start + offset, delta, 400 + delta, filtered, 10, 0))
+    connection.executemany("INSERT INTO samples VALUES (?,?,?,?,?,?)", rows)
+    connection.commit()
+    connection.close()
+    monkeypatch.setattr("pipeline.esp32_events.ESP_DB", database)
+
+    result = events_for(start - 120, start + 900)
+
+    assert len(result["cigarettes"]) == 1
+    assert result["cigarettes"][0]["start"] == start + 300
+    assert len(result["cigarette_near_misses"]) == 1
+    assert result["cigarette_near_misses"][0]["reason"] == "not_confirmed"
+
+
+def test_cigarette_detector_replays_december_30_golden_day_when_sensor_db_exists():
+    import pytest
+    from pathlib import Path
+    from pipeline.esp32_events import ESP_DB, events_for
+
+    if not Path(ESP_DB).is_file():
+        pytest.skip("local ESP32 database is not available")
+    start = datetime(2026, 12, 30, 0, 0, tzinfo=IST).timestamp()
+    end = datetime(2026, 12, 31, 0, 0, tzinfo=IST).timestamp()
+    result = events_for(start, end)
+    event_times = [
+        datetime.fromtimestamp(event["start"], IST).strftime("%H:%M")
+        for event in result["cigarettes"]
+    ]
+
+    assert event_times == [
+        "03:26", "09:42", "15:01", "16:23", "17:37", "18:22",
+    ]
+    near_miss_times = {
+        datetime.fromtimestamp(event["start"], IST).strftime("%H:%M")
+        for event in result["cigarette_near_misses"]
+    }
+    assert {"19:00", "19:42"} <= near_miss_times
+    assert not {"19:00", "19:42"}.intersection(event_times)
 
 
 def test_sleep():

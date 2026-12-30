@@ -34,6 +34,10 @@ try:
 except ImportError:
     from pipeline.asr_routing import choose_asr_route
 
+# IndicConformer is intentionally opt-in; executable Colab recognition remains
+# Whisper large-v3 until gated model access is granted.
+ASR_ROUTING_PLAN = choose_asr_route()
+
 
 def _release_cuda_memory(torch):
     import gc
@@ -178,6 +182,8 @@ def merge_speakers(lines, turns):
         ln["speaker"] = (
             best.get("speaker") or best.get("name") or "Unknown"
         ) if best else "Unknown"
+        if best and best.get("cluster_id"):
+            ln["cluster_id"] = best["cluster_id"]
         if best and best.get("name"):
             ln["speaker_name"] = best["name"]
     return lines
@@ -417,7 +423,7 @@ def remove_media_segments(segments):
                     (first_start is not None and current_start is not None
                      and current_start - first_start > 90)):
                 classify_window(window)
-                window = []
+                window = window[-2:]
         window.append(index)
     classify_window(window)
 
@@ -563,15 +569,17 @@ def _is_cuda_oom(error, torch):
     return "cuda out of memory" in message or "cuda error: out of memory" in message
 
 
-def llm_understand(lines, esp32, date, tier="daily"):
+def summary_model_for_tier(tier="daily", env=None):
     import os
-    import torch
-    model_name = (
-        os.environ.get("VJ_SUMMARY_MODEL", DAILY_SUMMARY_MODEL)
-        if tier == "daily" else WEEKLY_SUMMARY_MODEL
-    )
+    settings = os.environ if env is None else env
     if tier not in ("daily", "weekly"):
         raise ValueError(f"Unknown summary tier: {tier}")
+    return settings.get("VJ_SUMMARY_MODEL", DAILY_SUMMARY_MODEL) if tier == "daily" else WEEKLY_SUMMARY_MODEL
+
+
+def llm_understand(lines, esp32, date, tier="daily"):
+    import torch
+    model_name = summary_model_for_tier(tier)
     try:
         return _llm_understand_with_model(lines, esp32, date, model_name)
     except Exception as ex:
@@ -641,7 +649,12 @@ def _llm_understand_with_model(lines, esp32, date, model_name, prompt_override=N
         allowed_ids = {item["id"] for item in batch}
         if any(citation not in allowed_ids for citation in part.get("citations", [])):
             raise ValueError("Qwen cited a segment outside its supplied transcript chunk")
-        reports.append({"summary": part["summary"], "timeline": part["timeline"]})
+        if (part["summary"].strip() or part["timeline"].strip()) and not part.get("citations"):
+            raise ValueError("Qwen made a transcript claim without a segment citation")
+        reports.append({
+            "summary": part["summary"], "timeline": part["timeline"],
+            "citations": part.get("citations", []),
+        })
         corrections.extend(part["corrected_segments"])
 
     prompt = (
@@ -663,6 +676,12 @@ def _llm_understand_with_model(lines, esp32, date, model_name, prompt_override=N
           "refractory; sleep = dark + no motion.")
     result = parse_llm_output(json.dumps(_generate_json(llm, prompt, max_new_tokens=3000),
                                          ensure_ascii=False))
+    valid_ids = {f"S{index:04d}" for index in range(1, len(lines) + 1)}
+    citations = result.get("citations", [])
+    if not isinstance(citations, list) or any(item not in valid_ids for item in citations):
+        raise ValueError("Qwen cited a segment outside the supplied daily transcript")
+    if (result["summary"].strip() or result["llm_output"].strip()) and not citations:
+        raise ValueError("Qwen made a daily transcript claim without a segment citation")
     result["corrected_segments"] = corrections + result["corrected_segments"]
     result["cigarette_count"] = len(esp32.get("cigarettes", []))
     result["summary_model"] = model_name
@@ -687,8 +706,9 @@ def build_weekly_report_input(days):
             "Every factual claim must cite one or more supplied citation ids. "
             "Abstain when evidence is unknown or insufficient. Never infer facts "
             "from media; media was excluded. Do not invent missing days, speakers, "
-            "events, or trends. Return valid JSON with summary, highlights, "
-            "speaker_changes, and citations.\n"
+            "events, or trends. Return valid JSON with summary, llm_output, "
+            "cigarette_count, sleep_start, sleep_end, events, corrected_segments, "
+            "highlights, speaker_changes, and citations.\n"
             + json.dumps(normalized, ensure_ascii=False)
         ),
     }
@@ -696,10 +716,21 @@ def build_weekly_report_input(days):
 
 def weekly_report(days):
     report_input = build_weekly_report_input(days)
-    return _llm_understand_with_model(
+    result = _llm_understand_with_model(
         [], {}, "weekly", WEEKLY_SUMMARY_MODEL,
         prompt_override=report_input["prompt"],
     )
+    valid_ids = {
+        citation if isinstance(citation, str) else citation.get("id")
+        for day in report_input["days"] for citation in day["citations"]
+        if isinstance(citation, (str, dict))
+    }
+    citations = result.get("citations", [])
+    if not isinstance(citations, list) or any(item not in valid_ids for item in citations):
+        raise ValueError("Qwen cited a segment outside the supplied weekly summaries")
+    if (result.get("summary", "").strip() or result.get("llm_output", "").strip()) and not citations:
+        raise ValueError("Qwen made a weekly claim without a source citation")
+    return result
 
 
 def main():
@@ -720,8 +751,14 @@ def main():
     except ImportError:
         from pipeline.media_gate import classify_audio_file, gate_segments_before_asr
     audio_classification = classify_audio_file(a.audio)
-    pre_asr_audit = []
-    if audio_classification and audio_classification["decision"] == "exclude":
+    pre_asr_segments = []
+    if audio_classification:
+        pre_asr_segments = [{
+            "start": 0, "end": None, "speaker": "Media/Noise", "text": "",
+            "audio_features": audio_classification.pop("_features"),
+        }]
+    _, pre_asr_audit = gate_segments_before_asr(pre_asr_segments)
+    if pre_asr_audit:
         try:
             import soundfile as sf
             audio_duration = sf.info(a.audio).duration
@@ -737,8 +774,6 @@ def main():
         lines, lang = [], "unknown"
     else:
         lines, lang = transcribe(a.audio)
-        # Preserve a single gate path for any future feature-bearing audio chunks.
-        lines, pre_asr_audit = gate_segments_before_asr(lines)
     with open(a.diarization) as f:
         turns = json.load(f).get("turns", [])
     lines = merge_speakers(lines, turns)
@@ -798,7 +833,11 @@ def main():
     result["summary_citations"] = summary_citations
     result["cigarette_count"] = len(esp32.get("cigarettes", []))
     sensor_events = []
-    for event_type, key in (("cigarette", "cigarettes"), ("likely_sleep", "sleep")):
+    for event_type, key in (
+        ("cigarette", "cigarettes"),
+        ("cigarette_near_miss", "cigarette_near_misses"),
+        ("likely_sleep", "sleep"),
+    ):
         for event in esp32.get(key, []):
             stamp = event.get("start_iso") or event.get("end_iso")
             sensor_events.append({

@@ -8,7 +8,7 @@ Colab itself needs the user's Gmail login + GPU runtime; this script prepares
 the exact bundle and prints the one command to run there. It never fakes a
 Colab run and never deletes raw audio without verified Drive upload.
 """
-import json, sys, subprocess, tempfile
+import hashlib, json, sys, subprocess, tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from .config import RECORDINGS, DATA
@@ -37,6 +37,13 @@ def _day_chunks(date):
             paths.extend(p for p in folder.glob("*.wav")
                          if start_ts <= _chunk_start(p).timestamp() < end_ts)
     return sorted(paths, key=_chunk_start)
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 def _concat_audio(paths, destination):
     if not paths:
@@ -69,7 +76,8 @@ def package(date):
     turns, cleaned_paths, clean_offset = [], [], 0.0
     if chunks:
         from .clean import clean_file
-    for chunk in chunks:
+    cluster_profiles = {}
+    for chunk_index, chunk in enumerate(chunks):
         try:
             meta = clean_file(chunk)
             manifest["cleaned"].append(meta)
@@ -86,10 +94,28 @@ def package(date):
             try:
                 from .diarize import diarize
                 local = diarize(meta["cleaned"])
+                profile_source_hash = (
+                    _file_sha256(meta["cleaned"])
+                    if local.get("cluster_profiles") else None
+                )
                 for turn in local["turns"]:
+                    local_cluster = str(
+                        turn.get("cluster_id", turn.get("cluster", turn.get("speaker", "unknown")))
+                    )
                     turns.append({**turn,
+                                  "cluster_id": f"{chunk_index:04d}:{local_cluster}",
+                                  "speaker": "Unknown",
+                                  "speaker_role": "unresolved",
                                   "start": round(clean_offset + turn["start"], 2),
                                   "end": round(clean_offset + turn["end"], 2)})
+                for cluster, profile in local.get("cluster_profiles", {}).items():
+                    cluster_profiles[f"{chunk_index:04d}:{cluster}"] = {
+                        **profile,
+                        "audio_path": str(meta["cleaned"]),
+                        "offset": clean_offset,
+                        "local_cluster_id": str(cluster),
+                        "source_hash": profile_source_hash,
+                    }
             except Exception as ex:
                 manifest["diarization_errors"].append({"chunk": str(chunk), "error": str(ex)})
             try:
@@ -110,6 +136,8 @@ def package(date):
         manifest["audio_error"] = "No cleaned audio was produced"
     diarization = bundle / "diarization.json"
     diarization.write_text(json.dumps({"turns": turns}, indent=1, ensure_ascii=False))
+    from .speakers import save_cluster_profiles
+    save_cluster_profiles(date, cluster_profiles, root=DATA / "speaker-clusters")
     manifest["diarization"] = str(diarization)
     manifest["colab_command"] = (
         "python colab_pipeline.py --date %s --audio cleaned.mp3 --manifest manifest.json "

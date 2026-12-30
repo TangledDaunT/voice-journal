@@ -2,14 +2,17 @@
 import argparse
 import itertools
 import json
-import re
-import string
+from datetime import datetime
 from pathlib import Path
+import unicodedata
 
 
 def _words(text):
-    translation = str.maketrans("", "", string.punctuation)
-    return str(text or "").lower().translate(translation).split()
+    normalized = "".join(
+        " " if unicodedata.category(char).startswith("P") else char
+        for char in str(text or "").lower()
+    )
+    return normalized.split()
 
 
 def wer(reference, hypothesis):
@@ -103,7 +106,10 @@ def _event_time(event):
             try:
                 return float(event[key])
             except (TypeError, ValueError):
-                continue
+                try:
+                    return datetime.fromisoformat(str(event[key])).timestamp()
+                except ValueError:
+                    continue
     return None
 
 
@@ -127,14 +133,20 @@ def _event_match(reference, hypothesis, tolerance):
 
 
 def evaluate_golden_set(records):
-    wer_values, speaker_values, media_counts = [], [], (0, 0, 0)
+    wer_edits, wer_words, speaker_errors, speaker_seconds = 0.0, 0, 0.0, 0.0
+    media_counts = (0, 0, 0)
     ref_cigarettes, hyp_cigarettes = [], []
     for record in records:
         reference = record.get("reference", record.get("gold", {}))
         hypothesis = record.get("prediction", record.get("hypothesis", {}))
-        wer_values.append(wer(reference.get("text", ""), hypothesis.get("text", "")))
-        speaker_values.append(speaker_error_rate(
-            reference.get("turns", []), hypothesis.get("turns", [])))
+        ref_text = reference.get("text", "")
+        ref_word_count = len(_words(ref_text))
+        wer_edits += wer(ref_text, hypothesis.get("text", "")) * ref_word_count
+        wer_words += ref_word_count
+        ref_turns = reference.get("turns", [])
+        ref_duration = sum(_duration(turn) for turn in ref_turns)
+        speaker_errors += speaker_error_rate(ref_turns, hypothesis.get("turns", [])) * ref_duration
+        speaker_seconds += ref_duration
         counts = _pr_counts(reference.get("media", []), hypothesis.get("media", []))
         media_counts = tuple(left + right for left, right in zip(media_counts, counts))
         ref_events = reference.get("cigarette_events", [])
@@ -150,14 +162,16 @@ def evaluate_golden_set(records):
             ref_cigarettes.append((tp, int(hyp_count) - tp, int(ref_count) - tp))
     media = _pr(*media_counts)
     cigarette_totals = tuple(sum(item[index] for item in ref_cigarettes) for index in range(3))
-    count_error = sum(
-        abs(int(record.get("reference", record.get("gold", {})).get("cigarette_count", 0))
-            - int(record.get("prediction", record.get("hypothesis", {})).get("cigarette_count", 0)))
-        for record in records
-    )
+    count_error = 0
+    for record in records:
+        reference = record.get("reference", record.get("gold", {}))
+        hypothesis = record.get("prediction", record.get("hypothesis", {}))
+        ref_count = len(reference["cigarette_events"]) if "cigarette_events" in reference else int(reference.get("cigarette_count", 0))
+        hyp_count = len(hypothesis["cigarette_events"]) if "cigarette_events" in hypothesis else int(hypothesis.get("cigarette_count", 0))
+        count_error += abs(ref_count - hyp_count)
     return {
-        "wer": sum(wer_values) / len(wer_values) if wer_values else 0.0,
-        "speaker_error": sum(speaker_values) / len(speaker_values) if speaker_values else 0.0,
+        "wer": wer_edits / wer_words if wer_words else 0.0,
+        "speaker_error": speaker_errors / speaker_seconds if speaker_seconds else 0.0,
         "media": media,
         "cigarettes": {"count_error": count_error, **_pr(*cigarette_totals)},
         "records": len(records),

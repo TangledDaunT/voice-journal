@@ -2,8 +2,6 @@
 import json
 import numpy as np
 from .config import MODELS
-from .enrollment import load_enrollment
-from .speaker_prior import assign_clusters
 
 def _diarizer(num_speakers=-1, threshold=0.65):
     import sherpa_onnx
@@ -39,22 +37,69 @@ def diarize(path):
         cluster: sum(t["end"] - t["start"] for t in turns if t["cluster"] == cluster)
         for cluster in clusters
     }
-    embeddings = {}
-    for cluster in clusters:
-        parts = [
-            x[int(t["start"] * sr):int(t["end"] * sr)]
-            for t in turns
-            if t["cluster"] == cluster and t["end"] - t["start"] > 0.5
-        ]
-        if parts and sum(len(part) for part in parts) >= sr:
-            embeddings[cluster] = _embedding(np.concatenate(parts)[:sr * 30], sr)
-    enrolled = list(load_enrollment()["people"].values())
-    identity = assign_clusters(embeddings, durations, enrolled)
     for t in turns:
-        t.update(identity.get(t["cluster"], {
-            "speaker": "Media/Noise", "name": "Media/Noise",
-            "kind": "media_noise", "match_similarity": None,
-        }))
-    return {"file": str(path), "turns": turns, "speakers": identity}
+        t["cluster_id"] = str(t.pop("cluster"))
+        t["speaker"] = "Unknown"
+        t["speaker_role"] = "unresolved"
+    profiles = {
+        cluster: {
+            "local_cluster_id": cluster,
+            "duration": next(
+                (duration for key, duration in durations.items() if str(key) == cluster),
+                0.0,
+            ),
+        }
+        for cluster in {turn["cluster_id"] for turn in turns}
+    }
+    return {"file": str(path), "turns": turns, "cluster_profiles": profiles}
+
+
+def profiles_after_media(segments, profiles):
+    """Build embeddings from retained transcript intervals, never from excluded media."""
+    import soundfile as sf
+
+    intervals = {}
+    for segment in segments:
+        cluster = segment.get("cluster_id")
+        profile = profiles.get(cluster)
+        if not cluster or not isinstance(profile, dict) or not profile.get("audio_path"):
+            continue
+        try:
+            start = float(segment["start"]) - float(profile.get("offset", 0))
+            end = float(segment["end"]) - float(profile.get("offset", 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end > start:
+            intervals.setdefault(cluster, []).append((profile["audio_path"], start, end))
+
+    audio_cache = {}
+    resolved = {}
+    for cluster, spans in intervals.items():
+        path = spans[0][0]
+        if any(span[0] != path for span in spans):
+            raise ValueError(f"speaker cluster {cluster!r} maps to multiple audio files")
+        if path not in audio_cache:
+            audio, sample_rate = sf.read(path, dtype="float32")
+            if audio.ndim > 1:
+                audio = audio.mean(axis=1)
+            audio_cache[path] = (audio, sample_rate)
+        audio, sample_rate = audio_cache[path]
+        parts = [
+            audio[max(0, int(start * sample_rate)):min(len(audio), int(end * sample_rate))]
+            for _, start, end in spans
+        ]
+        parts = [part for part in parts if len(part) >= int(0.3 * sample_rate)]
+        if parts and sum(len(part) for part in parts) >= sample_rate:
+            resolved[cluster] = {
+                **profiles[cluster],
+                "embedding": _embedding(np.concatenate(parts)[:sample_rate * 30], sample_rate).tolist(),
+            }
+    return {
+        cluster: (
+            resolved[cluster] if cluster in resolved else profile
+        )
+        for cluster, profile in profiles.items()
+        if cluster in resolved or profile.get("embedding")
+    }
 if __name__ == "__main__":
     import sys; print(json.dumps(diarize(sys.argv[1]), indent=1))

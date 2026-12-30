@@ -13,6 +13,7 @@ from pipeline.media import classify_media_segment
 def test_ist_format_and_speaker_labels():
     assert format_ist("2026-12-30T08:30:00Z") == "14:00:00 IST"
     assert display_speaker("Speaker ?") == "Unidentified speaker"
+    assert display_speaker("Speaker 1") == "Main speaker"
     assert display_speaker("Speaker 11") == "Guest"
     assert display_speaker("Unknown", source_type="media") == "Background media excluded"
 
@@ -24,8 +25,8 @@ def test_speaker_aliases_select_two_regulars_and_keep_guests_distinct():
         {"speaker": "Speaker 11", "regular_or_guest": "guest", "speaking_time_seconds": 200},
     ]}
     assert _speaker_aliases(report) == {
-        "Speaker 5": "Shreyansh",
-        "Speaker 6": "Shivangi",
+        "Speaker 5": "Main speaker 1",
+        "Speaker 6": "Main speaker 2",
         "Speaker 11": "Guest 1",
     }
 
@@ -111,6 +112,39 @@ def test_audio_byte_range_and_dashboard_status(tmp_path, monkeypatch):
         thread.join(timeout=2)
 
 
+def test_dashboard_status_survives_server_restart(tmp_path, monkeypatch):
+    import pipeline.dashboard as dashboard
+    import pipeline.db as db
+
+    monkeypatch.setattr(db, "DB", tmp_path / "journal.db")
+    monkeypatch.setattr(dashboard, "DATA", tmp_path / "data")
+    monkeypatch.setattr(dashboard, "RECORDINGS", tmp_path / "recordings")
+    connection = db.init_db()
+    connection.execute(
+        "INSERT INTO days(date,summary,cigarette_count) VALUES(?,?,?)",
+        ("2026-12-30", "persistent after restart", 1),
+    )
+    connection.commit()
+
+    for _ in range(2):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = http.client.HTTPConnection(*server.server_address)
+            client.request("GET", "/api/status?date=2026-12-30")
+            response = client.getresponse()
+            payload = json.loads(response.read())
+            assert response.status == 200
+            assert payload["day"]["cigarette_count"] == 1
+            assert "Room-sensor events recorded 1 cigarette" in payload["summary"]["text"]
+            client.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
 def test_weekly_report_aggregates_stress_and_emotion(tmp_path, monkeypatch):
     import pipeline.db as db
 
@@ -156,6 +190,9 @@ def test_sensor_events_ground_summary_and_filter_media(tmp_path, monkeypatch):
             {"start_iso": "2026-12-30T14:56:00+05:30",
              "peak_delta": 60, "duration_min": 1.0, "confidence": 0.82},
             {"start_iso": "2026-12-30T20:12:00+05:30"},
+        ], "cigarette_near_misses": [
+            {"start_iso": "2026-12-30T15:10:00+05:30", "peak_delta": 58,
+             "reason": "not_confirmed"},
         ], "sleep": []},
     }))
     import_colab_result(result)
@@ -167,6 +204,9 @@ def test_sensor_events_ground_summary_and_filter_media(tmp_path, monkeypatch):
     assert day["cigarette_count"] == 2
     assert day["transcription_model"] == "faster-whisper/large-v3 + Hindi adapter"
     assert day["summary_model"] == "Qwen/Qwen3-14B-AWQ"
+    assert connection.execute(
+        "SELECT COUNT(*) FROM events WHERE type='cigarette_near_miss'"
+    ).fetchone()[0] == 1
     assert "Aaj ghar pe kya banana hai?" in day["summary"]
     assert "Antarctica" not in day["summary"]
     assert "14:56:00 IST" in day["summary"]
@@ -193,11 +233,18 @@ def test_cigarette_detector_uses_sustained_peak_clearup_and_refractory():
 
     samples = []
     start = 1_798_650_000
+    for offset in range(-120, 0, 10):
+        samples.append({
+            "ts": start + offset, "mq_delta": 0, "mq": 400, "mq_filtered": 400,
+        })
     for offset in range(0, 1201, 10):
         delta = 80 if offset < 120 else 85 if 800 <= offset < 920 else 0
         if offset == 60:
             delta = 107
-        samples.append({"ts": start + offset, "mq_delta": delta, "mq": 400 + delta})
+        samples.append({
+            "ts": start + offset, "mq_delta": delta, "mq": 400 + delta,
+            "mq_filtered": 400 + delta,
+        })
 
     found = cigarettes(samples)
     assert len(found) == 2

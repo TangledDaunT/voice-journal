@@ -65,6 +65,8 @@ temp/
 
 # Evaluation harness (audio, drafts, references, results)
 eval/*/
+!eval/golden/
+!eval/golden/**
 eval/results/
 eval-venv/
 

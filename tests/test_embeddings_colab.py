@@ -276,16 +276,16 @@ def test_qwen_falls_back_only_for_cuda_oom(monkeypatch):
 
     def fake_summary(lines, esp32, date, model):
         calls.append(model)
-        if model == colab_pipeline.SUMMARY_MODEL:
+        if model == colab_pipeline.WEEKLY_SUMMARY_MODEL:
             raise FakeOutOfMemoryError("CUDA out of memory")
         return {"summary_model": model}
 
     monkeypatch.setattr(colab_pipeline, "_llm_understand_with_model", fake_summary)
-    assert colab_pipeline.llm_understand([], {}, "2026-12-30") == {
+    assert colab_pipeline.llm_understand([], {}, "2026-12-30", tier="weekly") == {
         "summary_model": colab_pipeline.SUMMARY_FALLBACK_MODEL,
     }
     assert calls == [
-        colab_pipeline.SUMMARY_MODEL,
+        colab_pipeline.WEEKLY_SUMMARY_MODEL,
         colab_pipeline.SUMMARY_FALLBACK_MODEL,
     ]
 
@@ -297,8 +297,8 @@ def test_qwen_falls_back_only_for_cuda_oom(monkeypatch):
 
     monkeypatch.setattr(colab_pipeline, "_llm_understand_with_model", non_oom)
     with pytest.raises(RuntimeError, match="invalid AWQ config"):
-        colab_pipeline.llm_understand([], {}, "2026-12-30")
-    assert calls == [colab_pipeline.SUMMARY_MODEL]
+        colab_pipeline.llm_understand([], {}, "2026-12-30", tier="weekly")
+    assert calls == [colab_pipeline.WEEKLY_SUMMARY_MODEL]
 
 
 def test_qwen_awq_loader_uses_native_awq_config(monkeypatch):
@@ -329,7 +329,7 @@ def test_qwen_awq_loader_uses_native_awq_config(monkeypatch):
         ),
     )
 
-    colab_pipeline._load_summary_pipeline(colab_pipeline.SUMMARY_MODEL)
+    colab_pipeline._load_summary_pipeline(colab_pipeline.WEEKLY_SUMMARY_MODEL)
 
     config = calls["kwargs"]["model_kwargs"]["quantization_config"].values
     assert calls["kwargs"]["device_map"] == "auto"

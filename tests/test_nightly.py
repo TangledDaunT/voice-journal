@@ -52,9 +52,15 @@ def test_package_builds_colab_inputs_and_global_timestamp_map(tmp_path, monkeypa
     manifest = nightly.package(date)
     bundle = tmp_path / "data" / "colab-bundles" / date
     diarization = json.loads((bundle / "diarization.json").read_text())
+    local_profiles = json.loads(
+        (tmp_path / "data" / "speaker-clusters" / f"{date}.json").read_text()
+    )
 
     assert (bundle / "cleaned.mp3").exists()
     assert (bundle / "esp32_events.json").exists()
+    assert local_profiles == {}
+    assert diarization["turns"][0]["speaker"] == "Unknown"
+    assert "cluster_profiles" not in diarization
     assert manifest["timestamp_map"][2]["clean_start"] == 10.0
     assert manifest["chunks"][-1].endswith("020000.wav")
     assert diarization["turns"][2]["start"] == 11.0

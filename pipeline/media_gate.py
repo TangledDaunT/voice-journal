@@ -13,8 +13,10 @@ def classify_audio_features(features):
     features = features or {}
     probability = lambda key: _number(features.get(key), 0.0)
     enrolled = probability("enrolled_speaker_similarity")
-    speech = probability("speech_probability")
-    rms = _number(features.get("rms_dbfs"), 0.0)
+    speech_value = features.get("speech_probability")
+    speech = _number(speech_value, -1.0)
+    rms_value = features.get("rms_dbfs")
+    rms = _number(rms_value, 0.0)
     classes = ("music", "tv", "movie", "game")
     strongest_name, strongest = max(
         ((name, probability(f"{name}_probability")) for name in classes),
@@ -24,18 +26,20 @@ def classify_audio_features(features):
     if enrolled >= ENROLLED_MATCH_THRESHOLD or speech >= STRONG_SPEECH_THRESHOLD:
         return _decision("keep", False, max(enrolled, speech),
                          "enrolled voice match or strong near speech", "speech")
-    if media >= MEDIA_CLASS_THRESHOLD and speech <= LOW_SPEECH_THRESHOLD:
+    if (media >= MEDIA_CLASS_THRESHOLD and speech_value is not None
+            and speech <= LOW_SPEECH_THRESHOLD):
         return _decision("exclude", True, media,
                          f"high {strongest_name} probability with little speech", "media")
     far_or_quiet = rms <= FAR_ENERGY_DBFS
-    if media >= MEDIA_CLASS_THRESHOLD and far_or_quiet and enrolled < ENROLLED_MATCH_THRESHOLD:
+    if (media >= MEDIA_CLASS_THRESHOLD and rms_value is not None and far_or_quiet
+            and enrolled < ENROLLED_MATCH_THRESHOLD):
         return _decision("exclude", True, media,
                          "high media probability with distant/low-energy audio and no enrolled match",
                          "media")
     if media >= 0.65 or speech >= 0.45:
-        return _decision("uncertain", False, max(media, speech),
+        return _decision("uncertain", False, max(media, speech, 0.0),
                          "audio evidence is insufficient for safe exclusion", "unknown")
-    return _decision("keep", False, max(media, speech),
+    return _decision("keep", False, max(media, speech, 0.0),
                      "no strong media evidence", "speech")
 
 
@@ -84,11 +88,17 @@ def load_audio_event_classifier():
     except ImportError:
         return None
     try:
+        feature_extractor = transformers.AutoFeatureExtractor.from_pretrained(
+            model_id, local_files_only=True,
+        )
+        model = transformers.AutoModelForAudioClassification.from_pretrained(
+            model_id, local_files_only=True,
+        )
         return transformers.pipeline(
-            "audio-classification", model=model_id, local_files_only=True,
+            "audio-classification", model=model, feature_extractor=feature_extractor,
             device=0 if torch.cuda.is_available() else -1,
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, RuntimeError, AttributeError, KeyError):
         return None
 
 
@@ -100,7 +110,7 @@ def classify_audio_file(audio_path, classifier=None):
     features = {
         "music_probability": 0.0, "tv_probability": 0.0,
         "movie_probability": 0.0, "game_probability": 0.0,
-        "media_probability": 0.0, "speech_probability": 0.0,
+        "media_probability": 0.0,
     }
     for item in labels if isinstance(labels, list) else []:
         label = str(item.get("label", "")).lower()
@@ -114,9 +124,11 @@ def classify_audio_file(audio_path, classifier=None):
         if any(term in label for term in ("game", "gameplay")):
             features["game_probability"] = max(features["game_probability"], score)
         if "speech" in label or "conversation" in label:
-            features["speech_probability"] = max(features["speech_probability"], score)
+            features["speech_probability"] = max(
+                features.get("speech_probability", 0.0), score,
+            )
     features["media_probability"] = max(
         features["music_probability"], features["tv_probability"],
         features["movie_probability"], features["game_probability"],
     )
-    return classify_audio_features(features)
+    return {**classify_audio_features(features), "_features": features}
