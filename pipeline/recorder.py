@@ -9,6 +9,8 @@ def in_window(now=None):
 def chunk_path(now):
     d=RECORDINGS/now.strftime("%Y-%m-%d"); d.mkdir(parents=True,exist_ok=True)
     return d/(now.strftime("%H%M%S")+".wav")
+def chunk_seconds(now):
+    return max(1,3600-now.minute*60-now.second)
 def record_chunk(seconds=3600):
     now=datetime.now(IST); out=chunk_path(now)
     # parec: PipeWire default source = condenser mic on analog input
@@ -22,9 +24,7 @@ def main():
         if in_window():
             now=datetime.now(IST)
             # align to next hour, cap at window end 03:00
-            secs=3600-now.minute*60-now.second
-            if now.hour==2: secs=min(secs,3600-now.minute*60-now.second)
-            print(record_chunk(max(60,secs)),flush=True)
+            print(record_chunk(chunk_seconds(now)),flush=True)
         else:
             time.sleep(60)
 if __name__=="__main__": main()

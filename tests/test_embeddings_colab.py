@@ -1,6 +1,7 @@
 import json, sqlite3
+import pytest
 from pipeline.embeddings import embed, chunk_segments, store_embeddings, search
-from pipeline.colab_pipeline import merge_speakers
+from pipeline.colab_pipeline import map_recording_times, merge_speakers, parse_llm_output
 from pipeline.drive_upload import remote_ready
 
 def test_hash_embedding_deterministic():
@@ -22,7 +23,69 @@ def test_merge_speakers_by_overlap():
     out = merge_speakers(lines, turns)
     assert out[0]["speaker"] == "Shreyansh" and out[1]["speaker"] == "Speaker 2"
 
+def test_llm_output_must_be_valid_structured_result():
+    result = {"summary": "ok", "llm_output": "details", "cigarette_count": 0,
+              "sleep_start": None, "sleep_end": None, "events": [],
+              "corrected_segments": []}
+    assert parse_llm_output(json.dumps(result)) == result
+    try:
+        parse_llm_output("not json")
+    except ValueError as exc:
+        assert "invalid structured JSON" in str(exc)
+    else:
+        raise AssertionError("invalid LLM output must fail explicitly")
+
+def test_timestamp_map_restores_recording_time():
+    lines = [{"start": 2.0, "end": 4.0}]
+    mapping = [{"clean_start": 0.0, "clean_end": 5.0, "orig_start": 10.0,
+                "source_start": "2026-12-30T13:00:00+05:30"}]
+    mapped = map_recording_times(lines, mapping)
+    assert mapped[0]["recorded_start"] == "2026-12-30T13:00:12+05:30"
+    assert mapped[0]["recorded_end"] == "2026-12-30T13:00:14+05:30"
+
 def test_drive_guard_never_deletes_without_remote():
     ok, why = remote_ready()
     if not ok:
         assert "kept" in why or "not" in why
+
+def test_drive_guard_rejects_nonpersonal_account(monkeypatch):
+    import pipeline.drive_upload as drive_upload
+
+    def fake_run(args, **kwargs):
+        class Result:
+            stdout = ("gdrive-personal:\n" if args[1] == "listremotes"
+                      else json.dumps({"Email": "work@example.com"}))
+        return Result()
+
+    monkeypatch.setattr(drive_upload.subprocess, "run", fake_run)
+    ok, why = drive_upload.remote_ready()
+    assert not ok and "Raw audio kept" in why
+
+def test_upload_does_not_delete_raw_for_wrong_account(tmp_path, monkeypatch):
+    import pipeline.drive_upload as drive_upload
+
+    def fake_run(args, **kwargs):
+        class Result:
+            stdout = ("gdrive-personal:\n" if args[1] == "listremotes"
+                      else json.dumps({"Email": "work@example.com"}))
+        return Result()
+
+    raw, cleaned = tmp_path / "raw.wav", tmp_path / "cleaned.mp3"
+    raw.write_bytes(b"raw")
+    cleaned.write_bytes(b"cleaned")
+    monkeypatch.setattr(drive_upload.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="not verified"):
+        drive_upload.upload_and_delete_raw(cleaned, raw=raw)
+    assert raw.exists()
+
+def test_drive_guard_accepts_only_verified_personal_account(monkeypatch):
+    import pipeline.drive_upload as drive_upload
+
+    def fake_run(args, **kwargs):
+        class Result:
+            stdout = ("gdrive-personal:\n" if args[1] == "listremotes"
+                      else json.dumps({"Email": "shreyanshmishra2810@gmail.com"}))
+        return Result()
+
+    monkeypatch.setattr(drive_upload.subprocess, "run", fake_run)
+    assert drive_upload.remote_ready() == (True, "ok")

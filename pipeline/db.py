@@ -22,13 +22,23 @@ def add_event(date,ts,type_,detail):
 def set_speaker_name(label,name):
  c=init_db(); c.execute("INSERT INTO speakers(label,name) VALUES(?,?) ON CONFLICT(label) DO UPDATE SET name=excluded.name",(label,name)); c.commit()
 def import_colab_result(path):
- d=json.load(open(path)); date=d["date"]; upsert_day(date,llm_output=d.get("llm_output"),summary=d.get("summary"),cigarette_count=d.get("cigarette_count",0),sleep_start=d.get("sleep_start"),sleep_end=d.get("sleep_end"))
- for s in d.get("segments",[]): add_segment(date,s.get("start"),s.get("end"),s.get("speaker","Speaker 1"),s.get("text",""),"colab",s.get("corrected_text"))
- for e in d.get("events",[]): add_event(date,e.get("ts"),e.get("type"),e.get("detail",""))
+ with open(path) as f: d=json.load(f)
+ date=d["date"]; c=init_db()
+ with c:
+  c.execute("INSERT INTO days(date,llm_output,summary,cigarette_count,sleep_start,sleep_end) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(date) DO UPDATE SET llm_output=excluded.llm_output,summary=excluded.summary,"
+            "cigarette_count=excluded.cigarette_count,sleep_start=excluded.sleep_start,sleep_end=excluded.sleep_end",
+            (date,d.get("llm_output"),d.get("summary"),d.get("cigarette_count",0),d.get("sleep_start"),d.get("sleep_end")))
+  c.execute("DELETE FROM segments WHERE date=?",(date,))
+  c.execute("DELETE FROM events WHERE date=?",(date,))
+  c.executemany("INSERT INTO segments(date,start_ts,end_ts,speaker,text,corrected_text,source) VALUES(?,?,?,?,?,?,?)",
+                [(date,str(s.get("recorded_start") or s.get("start")),str(s.get("recorded_end") or s.get("end")),s.get("speaker","Speaker 1"),s.get("text",""),s.get("corrected_text"),"colab") for s in d.get("segments",[])])
+  c.executemany("INSERT INTO events(date,ts,type,detail) VALUES(?,?,?,?)",
+                [(date,e.get("ts"),e.get("type"),e.get("detail","")) for e in d.get("events",[])])
  # embed transcript chunks into local vector store for semantic search
  try:
   from .embeddings import store_embeddings
-  store_embeddings(init_db(),date,d.get("segments",[]))
+  store_embeddings(c,date,d.get("segments",[]))
  except Exception as ex:
   print("embedding skipped:",ex)
  return date
