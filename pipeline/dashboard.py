@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler,HTTPServer
 from urllib.parse import parse_qs,urlparse
 from pathlib import Path
 from .db import init_db,seed_today,set_speaker_name
+from .embeddings import search as vector_search
 def data():
  seed_today(); c=init_db()
  rec=sorted(str(p) for p in (Path.home()/"voice-journal-data/recordings").glob("*"))[-10:]
@@ -12,7 +13,11 @@ def data():
  "speakers":[dict(r) for r in c.execute("SELECT * FROM speakers")],"recordings":rec}
 class H(BaseHTTPRequestHandler):
  def do_GET(self):
-  if urlparse(self.path).path=="/api/status":
+  u=urlparse(self.path)
+  if u.path=="/api/search":
+   q=parse_qs(u.query).get("q",[""])[0]
+   b=json.dumps(vector_search(init_db(),q),ensure_ascii=False).encode(); self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers(); self.wfile.write(b); return
+  if u.path=="/api/status":
    b=json.dumps(data(),ensure_ascii=False).encode(); self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers(); self.wfile.write(b); return
   d=data(); day=d["days"][0] if d["days"] else {}
   ev="".join(f"<li>{html.escape(str(e['date']))} {html.escape(str(e['ts']))} <b>{html.escape(str(e['type']))}</b> {html.escape(str(e['detail']))}</li>" for e in d["events"])
@@ -25,7 +30,7 @@ class H(BaseHTTPRequestHandler):
 <section><h2>Events (ESP32)</h2><ul>{ev}</ul></section>
 <section><h2>Speakers</h2><ul>{spk}</ul><form method=POST action=/speaker><input name=label placeholder='Speaker 1'><input name=name placeholder='Shreyansh'><button>Rename speaker</button></form></section>
 <section><h2>Transcript</h2>{seg}</section>
-<section><h2>Recordings</h2><ul>{rec}</ul></section>
+<section><h2>Semantic search</h2><form method=GET action=/api/search><input name=q placeholder='fuse box, cigarette, kaam'><button>Search journal</button></form></section><section><h2>Recordings</h2><ul>{rec}</ul></section>
 <section><h2>Past days</h2><ul>{''.join('<li>'+html.escape(str(x['date']))+' cigarettes '+str(x['cigarette_count'])+'</li>' for x in d['days'])}</ul></section>"""
   b=page.encode(); self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.end_headers(); self.wfile.write(b)
  def do_POST(self):

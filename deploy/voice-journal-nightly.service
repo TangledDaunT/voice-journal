@@ -1,0 +1,5 @@
+[Unit]
+Description=Voice journal nightly packaging (clean, ESP32 events, Colab bundle)
+[Service]
+WorkingDirectory=%h/voice-journal
+ExecStart=%h/voice-journal/venv/bin/python -m pipeline.nightly

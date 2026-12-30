@@ -24,3 +24,22 @@ conversation time/topics, speakers present, light usage, air-quality trend.
 - Colab flow: cleaned audio + ESP32 events JSON go to Google Colab, pipeline/colab_pipeline.py runs Whisper large-v3 + Qwen2.5-7B, result JSON imported with pipeline.db.import_colab_result into DB, dashboard shows it.
 - Cleaned audio to personal Drive shreyanshmishra2810@gmail.com via rclone remote gdrive-personal, raw deleted only after size verify. Blocker: that remote still needs user authorisation on HP.
 - Open questions: Colab account/auth method to automate, Drive authorisation, speaker naming once diarization labels seen, retention period for cleaned audio.
+
+## Full spec implementation (2026-12-30 evening)
+- Copilot CLI was launched inside ~/voice-journal with the full spec; it returned
+  "You have exceeded your monthly quota" with 0 changes, so implementation was
+  completed directly in this repo and verified by tests. Rerun Copilot after quota reset if desired.
+- Nightly: deploy/voice-journal-nightly.timer 03:15 IST runs pipeline.nightly:
+  local VAD clean + timestamp map, ESP32 events, Colab bundle in
+  ~/voice-journal-data/colab-bundles/<date>/.
+- Colab: colab/voice_journal_daily.ipynb (GPU accelerator metadata, T4) runs the
+  same pipeline/colab_pipeline.py daily: Whisper large-v3 float16 word timestamps,
+  local diarization merged by overlap, Qwen2.5-7B-Instruct structured JSON
+  (summary, corrected segments, cigarette count, sleep, events). User signs in
+  with personal Gmail and selects NVIDIA GPU runtime; script exits clearly if no CUDA.
+- Embeddings/vector DB: pipeline/embeddings.py, multilingual MiniLM when available,
+  hashing fallback offline; vectors in SQLite embeddings table, dashboard /api/search.
+- Drive guard: pipeline/drive_upload.py refuses and keeps raw until rclone remote
+  gdrive-personal is authorised with shreyanshmishra2810@gmail.com; size-verified
+  upload before any raw deletion. Never work account.
+- Dashboard: http://192.168.1.28:8896/ LAN, http://100.99.161.57:8896/ Tailscale.

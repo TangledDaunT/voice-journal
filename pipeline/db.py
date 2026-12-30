@@ -25,6 +25,12 @@ def import_colab_result(path):
  d=json.load(open(path)); date=d["date"]; upsert_day(date,llm_output=d.get("llm_output"),summary=d.get("summary"),cigarette_count=d.get("cigarette_count",0),sleep_start=d.get("sleep_start"),sleep_end=d.get("sleep_end"))
  for s in d.get("segments",[]): add_segment(date,s.get("start"),s.get("end"),s.get("speaker","Speaker 1"),s.get("text",""),"colab",s.get("corrected_text"))
  for e in d.get("events",[]): add_event(date,e.get("ts"),e.get("type"),e.get("detail",""))
+ # embed transcript chunks into local vector store for semantic search
+ try:
+  from .embeddings import store_embeddings
+  store_embeddings(init_db(),date,d.get("segments",[]))
+ except Exception as ex:
+  print("embedding skipped:",ex)
  return date
 def seed_today():
  c=init_db()

@@ -1,0 +1,7 @@
+[Unit]
+Description=Run voice journal nightly at 03:15 IST after recording window ends
+[Timer]
+OnCalendar=*-*-* 03:15:00 Asia/Kolkata
+Persistent=true
+[Install]
+WantedBy=timers.target
