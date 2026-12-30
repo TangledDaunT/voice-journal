@@ -1,0 +1,10 @@
+[Unit]
+Description=Voice journal recorder 13:00-03:00 condenser mic
+After=pipewire.service
+[Service]
+WorkingDirectory=%h/voice-journal
+ExecStart=%h/voice-journal/venv/bin/python -m pipeline.recorder
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=default.target

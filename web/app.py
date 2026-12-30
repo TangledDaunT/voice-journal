@@ -1614,6 +1614,18 @@ def _get_spectral_centroid(audio, sample_rate):
         return 0
 
 
+@app.route("/api/voice-journal/status")
+def voice_journal_status():
+    import json as _json
+    from pathlib import Path as _P
+    data=_P.home()/"voice-journal-data"; speakers=[]; reg=data/"speakers.json"
+    if reg.exists():
+        speakers=[{k:v for k,v in x.items() if k!="embedding"} for x in _json.loads(reg.read_text()).get("speakers",[])]
+    return {"recording_window":"13:00-03:00 IST","speakers":speakers,
+            "recordings":len(list((data/"recordings").rglob("*.wav"))),
+            "cleaned":len(list((data/"cleaned").glob("*.mp3"))),
+            "cigarette_delta_threshold":70}
+
 if __name__ == '__main__':
     import argparse
 
