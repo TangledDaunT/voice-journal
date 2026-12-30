@@ -6,6 +6,7 @@ from .colab_pipeline import merge_speakers, map_recording_times
 from .media import remove_media_segments
 from .time_utils import format_ist
 DB=Path(os.environ.get("VOICE_JOURNAL_DB",Path.home()/"voice-journal-data/voice_journal.db"))
+_MEDIA_CLASSIFIER_VERSION = 2
 def conn():
  DB.parent.mkdir(parents=True,exist_ok=True); c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
 def init_db():
@@ -30,7 +31,10 @@ def _ensure_columns(connection, table, columns):
    connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
 
 def _migrate(c):
- _ensure_columns(c, "days", {"summary_json": "TEXT"})
+ _ensure_columns(c, "days", {
+  "summary_json": "TEXT",
+  "media_classifier_version": "INTEGER NOT NULL DEFAULT 0",
+ })
  _ensure_columns(c, "segments", {
   "source_type": "TEXT NOT NULL DEFAULT 'speech'",
   "confidence": "REAL",
@@ -49,6 +53,7 @@ def _migrate(c):
  c.execute("CREATE INDEX IF NOT EXISTS idx_segments_date_time ON segments(date,start_ts)")
  c.execute("CREATE INDEX IF NOT EXISTS idx_events_date_time ON events(date,ts)")
  c.commit()
+ _reclassify_stale_days(c)
 
 def _event_count(events, fallback=0):
  sensor_cigarettes = events.get("esp32", {}).get("cigarettes")
@@ -119,8 +124,7 @@ def _grounded_summary(segments, events, cigarette_count, media_count=0):
   "source": "non-media transcript and recorded events",
  }
 
-def refresh_day_summary(date, force=False):
- c=init_db()
+def _refresh_day_summary(c, date, force=False):
  day=c.execute("SELECT cigarette_count,summary_json FROM days WHERE date=?",(date,)).fetchone()
  if not day:
   return None
@@ -148,6 +152,68 @@ def refresh_day_summary(date, force=False):
    summary["text"],summary["text"],encoded,cigarette_count))
  c.commit()
  return summary
+
+def refresh_day_summary(date, force=False):
+ return _refresh_day_summary(init_db(), date, force)
+
+def _rebuild_speaker_daily(c, date):
+ rows = [dict(row) for row in c.execute(
+  "SELECT start_ts AS recorded_start,end_ts AS recorded_end,speaker,text,corrected_text "
+  "FROM segments WHERE date=? ORDER BY start_ts,id", (date,))]
+ analyses = analyze_speakers(rows, date)
+ c.execute("DELETE FROM speaker_daily WHERE date=?", (date,))
+ c.executemany(
+  "INSERT INTO speaker_daily(date,speaker,speaking_time_seconds,stress_level,emotion,"
+  "speaking_style,segment_count,stress_score,stress_count,emotion_distribution,"
+  "words_per_minute,analysis_basis) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+  [(item["date"],item["speaker"],item["speaking_time_seconds"],item["stress_level"],
+    item["emotion"],item["speaking_style"],item["segment_count"],item["stress_score"],
+    item["stress_count"],json.dumps(item["emotion_distribution"]),
+    item["words_per_minute"],item["analysis_basis"]) for item in analyses])
+
+def _reclassify_stale_days(c):
+ stale_dates = [row["date"] for row in c.execute(
+  "SELECT date FROM days WHERE COALESCE(media_classifier_version,0)<?",
+  (_MEDIA_CLASSIFIER_VERSION,))]
+ for date in stale_dates:
+  stored = [dict(row) for row in c.execute(
+   "SELECT id,start_ts,end_ts,speaker,text,corrected_text FROM segments "
+   "WHERE date=? ORDER BY start_ts,id", (date,))]
+  classifier_input = [{
+   "id": row["id"], "start": row["start_ts"], "end": row["end_ts"],
+   "speaker": row["speaker"], "text": row["text"],
+   "corrected_text": row["corrected_text"],
+  } for row in stored]
+  kept, detected = remove_media_segments(classifier_input)
+  kept_ids = {item["id"] for item in kept}
+  removed_ids = [row["id"] for row in stored if row["id"] not in kept_ids]
+  for item in detected:
+   exists = c.execute(
+    "SELECT 1 FROM media_audit WHERE date=? AND start_ts IS ? AND end_ts IS ? AND text=?",
+    (date, str(item.get("start")), str(item.get("end")), item.get("text", ""))).fetchone()
+   if not exists:
+    c.execute(
+     "INSERT INTO media_audit(date,start_ts,end_ts,speaker,text,reason,confidence) "
+     "VALUES(?,?,?,?,?,?,?)",
+     (date, str(item.get("start")), str(item.get("end")), item.get("speaker"),
+      item.get("text", ""), item.get("reason", "unspecified"),
+      float(item.get("confidence") or 0.0)))
+  if removed_ids:
+   c.executemany("DELETE FROM segments WHERE id=?", [(segment_id,) for segment_id in removed_ids])
+  seen = set()
+  for row in c.execute(
+   "SELECT id,start_ts,end_ts,speaker,text FROM media_audit WHERE date=? ORDER BY id",
+   (date,)).fetchall():
+   key = (row["start_ts"], row["end_ts"], row["text"])
+   if key in seen:
+    c.execute("DELETE FROM media_audit WHERE id=?", (row["id"],))
+   else:
+    seen.add(key)
+  _rebuild_speaker_daily(c, date)
+  _refresh_day_summary(c, date, force=True)
+  c.execute("UPDATE days SET media_classifier_version=? WHERE date=?",
+            (_MEDIA_CLASSIFIER_VERSION, date))
+  c.commit()
 
 def upsert_day(date,**kw):
  c=init_db(); c.execute("INSERT OR IGNORE INTO days(date) VALUES(?)",(date,))
@@ -239,10 +305,12 @@ def import_colab_result(path, diarization_path=None, manifest_path=None):
  sleep_start=sleep_periods[0]["ts"] if sleep_periods else d.get("sleep_start")
  sleep_end=sleep_periods[-1]["ts"] if sleep_periods else d.get("sleep_end")
  with c:
-  c.execute("INSERT INTO days(date,llm_output,summary,cigarette_count,sleep_start,sleep_end) VALUES(?,?,?,?,?,?) "
+  c.execute("INSERT INTO days(date,llm_output,summary,cigarette_count,sleep_start,sleep_end,media_classifier_version) VALUES(?,?,?,?,?,?,?) "
             "ON CONFLICT(date) DO UPDATE SET llm_output=excluded.llm_output,summary=excluded.summary,"
-            "cigarette_count=excluded.cigarette_count,sleep_start=excluded.sleep_start,sleep_end=excluded.sleep_end",
-            (date,d.get("llm_output"),"",cigarette_count,sleep_start,sleep_end))
+            "cigarette_count=excluded.cigarette_count,sleep_start=excluded.sleep_start,sleep_end=excluded.sleep_end,"
+            "media_classifier_version=excluded.media_classifier_version",
+            (date,d.get("llm_output"),"",cigarette_count,sleep_start,sleep_end,
+             _MEDIA_CLASSIFIER_VERSION))
   c.execute("DELETE FROM segments WHERE date=?",(date,))
   c.execute("DELETE FROM events WHERE date=?",(date,))
   c.execute("DELETE FROM speaker_daily WHERE date=?",(date,))

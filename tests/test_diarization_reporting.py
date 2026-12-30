@@ -209,3 +209,80 @@ def test_colab_import_caps_named_speakers_at_four_plus_unknown(tmp_path, monkeyp
         row[0] for row in connection.execute("SELECT DISTINCT speaker FROM segments")
     }
     assert speakers == {"Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Unknown"}
+
+
+def test_alternating_speaker_antarctic_window_and_versioned_reclassification(
+        tmp_path, monkeypatch):
+    import pipeline.db as db
+
+    monkeypatch.setattr(db, "DB", tmp_path / "voice-journal.db")
+    connection = init_db()
+    date = "2026-12-30"
+    connection.execute(
+        "INSERT INTO days(date,summary,llm_output) VALUES(?,?,?)",
+        (date, "old mountain trip summary", "old hallucinated trip to the mountains"),
+    )
+    lines = [
+        ("15:50:00", "15:50:10", "Shreyansh", "Aaj ghar pe kya banana hai?"),
+        ("15:50:54", "15:51:04", "Speaker 1",
+         "At the whaling station on the island, the captain watched the icy mountains."),
+        ("15:51:04", "15:51:14", "Speaker 2",
+         "The sailors crossed the glacial ridges during the expedition."),
+        ("15:51:14", "15:51:17", "Speaker 1", "अंतार्टिका सब्सक्राइब"),
+        ("15:51:17", "15:51:29", "Speaker 2",
+         "Germans and Nazis reached South Georgia, where a glacier looked like an alien spacecraft."),
+        ("15:51:29", "15:51:39", "Speaker 1",
+         "Across the Weddell Sea, the ship continued its journey."),
+    ]
+    connection.executemany(
+        "INSERT INTO segments(date,start_ts,end_ts,speaker,text,source) "
+        "VALUES(?,?,?,?,?,'colab')",
+        [(date, start, end, speaker, text) for start, end, speaker, text in lines],
+    )
+    connection.execute(
+        "INSERT INTO speaker_daily(date,speaker,speaking_time_seconds,stress_level,"
+        "emotion,speaking_style,segment_count) VALUES(?,?,?,?,?,?,?)",
+        (date, "Speaker 2", 99, "high", "anxious", "detailed", 5),
+    )
+    media_text = lines[1][3]
+    connection.executemany(
+        "INSERT INTO media_audit(date,start_ts,end_ts,speaker,text,reason,confidence) "
+        "VALUES(?,?,?,?,?,?,?)",
+        [(date, lines[1][0], lines[1][1], lines[1][2], media_text,
+          "old classifier", 0.8)] * 2,
+    )
+    connection.commit()
+
+    connection = init_db()
+    kept = connection.execute(
+        "SELECT speaker,text FROM segments WHERE date=?", (date,)
+    ).fetchall()
+    assert [(row["speaker"], row["text"]) for row in kept] == [
+        ("Shreyansh", "Aaj ghar pe kya banana hai?")
+    ]
+    audit = connection.execute(
+        "SELECT COUNT(*) FROM media_audit WHERE date=?", (date,)
+    ).fetchone()[0]
+    assert audit == 5
+    daily = connection.execute(
+        "SELECT speaker,segment_count FROM speaker_daily WHERE date=?", (date,)
+    ).fetchall()
+    assert [(row["speaker"], row["segment_count"]) for row in daily] == [
+        ("Shreyansh", 1)
+    ]
+    day = connection.execute(
+        "SELECT summary,llm_output,summary_json,media_classifier_version "
+        "FROM days WHERE date=?", (date,)
+    ).fetchone()
+    assert "Aaj ghar pe kya banana hai?" in day["summary"]
+    assert "mountain" not in day["summary"].lower()
+    assert day["llm_output"] == day["summary"]
+    assert [citation["text"] for citation in json.loads(day["summary_json"])["citations"]] == [
+        "Aaj ghar pe kya banana hai?"
+    ]
+    assert day["media_classifier_version"] == db._MEDIA_CLASSIFIER_VERSION
+
+    init_db()
+    assert connection.execute(
+        "SELECT COUNT(*) FROM media_audit WHERE date=?", (date,)
+    ).fetchone()[0] == 5

@@ -150,6 +150,15 @@ _GEOGRAPHIC_MEDIA_CUES = (
     re.compile(r"\b(?:mountain range|mountains|expedition|research station)\b", re.I),
     re.compile(r"\b(?:scientists|researchers|documentary|the story of|deep beneath)\b", re.I),
 )
+_ANTARCTIC_WINDOW_CUES = (
+    re.compile(r"\b(?:antarctica|antarctic|polar|weddell sea|south georgia)\b|"
+               r"(?:अंटार्कटिका|अन्तार्कटिका|अंतार्कटिका|अंतार्टिका)", re.I),
+    re.compile(r"\b(?:glacier|glacial|ice|icy|snow|frozen|whaling station|iceberg)\b", re.I),
+    re.compile(r"\b(?:captain|sailors?|expedition|ship|island|station)\b", re.I),
+    re.compile(r"\b(?:germans?|nazis?|historical|voyage|sailed|discovered|reached)\b", re.I),
+)
+_HINDI_SUBSCRIBE_CUE = re.compile(r"(?:सब्सक्राइब|सब्सक्राइब करें)", re.I)
+_DEVANAGARI = re.compile(r"[\u0900-\u097f]")
 _ENGLISH_FUNCTION_WORDS = frozenset(
     "a about after all also an and are as at be because been before being between "
     "both but by can could did do does during each even for from had has have he "
@@ -177,6 +186,37 @@ def _narration_result(text, language_shift=False):
     if language_shift and enough_english and hindi_cues == 0 and narration_cues >= 1:
         return {"is_media": True, "confidence": 0.88,
                 "reason": "English narration after household language shift"}
+    return None
+
+
+def _timeline_seconds(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    text = str(value or "")
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        try:
+            parts = text.rsplit("T", 1)[-1].split("+", 1)[0].split("-", 1)[0]
+            hour, minute, *second = parts.split(":")
+            return int(hour) * 3600 + int(minute) * 60 + (float(second[0]) if second else 0)
+        except (ValueError, IndexError):
+            return None
+
+
+def _antarctic_documentary_window(text):
+    words = re.findall(r"[a-z']+", text.lower())
+    english_count = sum(word in _ENGLISH_FUNCTION_WORDS for word in words)
+    cue_count = sum(bool(pattern.search(text)) for pattern in _ANTARCTIC_WINDOW_CUES)
+    third_person_narration = bool(re.search(
+        r"\b(?:was|were|had|sailed|arrived|reached|crossed|found|led|"
+        r"captain|sailors?|germans?|nazis?)\b", text, re.I
+    ))
+    if len(words) >= 20 and english_count >= 4 and cue_count >= 2 and third_person_narration:
+        return {"is_media": True, "confidence": 0.92,
+                "reason": "geographic documentary narration"}
     return None
 
 
@@ -213,6 +253,45 @@ def remove_media_segments(segments):
             + len(_HINGLISH_CUES.findall(segment.get("text", "")))
         )
 
+    chronological = sorted(
+        range(len(segments)),
+        key=lambda index: _timeline_seconds(segments[index].get("start"))
+        if _timeline_seconds(segments[index].get("start")) is not None else index,
+    )
+    window = []
+
+    def classify_window(indices):
+        if not indices:
+            return
+        text = " ".join(segments[index].get("text", "") for index in indices)
+        result = _antarctic_documentary_window(text)
+        if result:
+            for index in indices:
+                if not results[index]["is_media"]:
+                    results[index] = result
+
+    for index in chronological:
+        segment = segments[index]
+        text = segment.get("text", "")
+        is_hindi_household = (
+            bool(_HINGLISH_CUES.search(text))
+            or (_DEVANAGARI.search(text) and not _HINDI_SUBSCRIBE_CUE.search(text))
+        )
+        if is_hindi_household:
+            classify_window(window)
+            window = []
+            continue
+        if window:
+            previous = segments[window[-1]]
+            previous_end = _timeline_seconds(previous.get("end"))
+            current_start = _timeline_seconds(segment.get("start"))
+            gap = current_start - previous_end if previous_end is not None and current_start is not None else 0
+            if gap > 30 or gap < 0:
+                classify_window(window)
+                window = []
+        window.append(index)
+    classify_window(window)
+
     start = 0
     while start < len(segments):
         speaker = segments[start].get("speaker", "Unknown")
@@ -221,10 +300,9 @@ def remove_media_segments(segments):
             previous, current = segments[end - 1], segments[end]
             if current.get("speaker", "Unknown") != speaker:
                 break
-            try:
-                gap = float(current["start"]) - float(previous["end"])
-            except (KeyError, TypeError, ValueError):
-                gap = 0
+            previous_end = _timeline_seconds(previous.get("end"))
+            current_start = _timeline_seconds(current.get("start"))
+            gap = current_start - previous_end if previous_end is not None and current_start is not None else 0
             if gap > 15 or gap < 0:
                 break
             end += 1
