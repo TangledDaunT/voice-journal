@@ -16,6 +16,7 @@ Run INSIDE Colab on an NVIDIA GPU runtime (same code every day):
 Nothing here fakes GPU/auth: if CUDA is absent it exits with a clear error.
 """
 import argparse, json, sys
+from datetime import datetime, timedelta
 
 def transcribe(audio):
     import torch
@@ -40,6 +41,48 @@ def merge_speakers(lines, turns):
         ln["speaker"] = (best.get("name") or best.get("speaker")) if best else "Speaker ?"
     return lines
 
+def map_recording_times(lines, timestamp_map):
+    def find_entry(value, is_end):
+        for entry in timestamp_map:
+            start, end = entry["clean_start"], entry["clean_end"]
+            matches = start <= value <= end if is_end else start <= value < end
+            if matches:
+                return entry
+        return None
+
+    for line in lines:
+        start, end = line["start"], line["end"]
+        start_entry, end_entry = find_entry(start, False), find_entry(end, True)
+        if not start_entry or not end_entry:
+            continue
+        start_time = datetime.fromisoformat(start_entry["source_start"])
+        end_time = datetime.fromisoformat(end_entry["source_start"])
+        line["recorded_start"] = (
+            start_time + timedelta(seconds=start_entry["orig_start"] +
+                                   start - start_entry["clean_start"])
+        ).isoformat()
+        line["recorded_end"] = (
+            end_time + timedelta(seconds=end_entry["orig_start"] +
+                                 end - end_entry["clean_start"])
+        ).isoformat()
+    return lines
+
+def parse_llm_output(out):
+    try:
+        result = json.loads(out[out.index("{"):out.rindex("}") + 1])
+    except (ValueError, json.JSONDecodeError) as ex:
+        raise ValueError("Qwen returned invalid structured JSON") from ex
+    required = {"summary", "llm_output", "cigarette_count", "sleep_start",
+                "sleep_end", "events", "corrected_segments"}
+    if not isinstance(result, dict) or not required.issubset(result):
+        raise ValueError("Qwen JSON is missing required daily-summary fields")
+    if (not isinstance(result["cigarette_count"], int) or
+            isinstance(result["cigarette_count"], bool) or
+            not isinstance(result["events"], list) or
+            not isinstance(result["corrected_segments"], list)):
+        raise ValueError("Qwen JSON has invalid field types")
+    return result
+
 def llm_understand(lines, esp32, date):
     from transformers import pipeline
     import torch
@@ -60,10 +103,7 @@ def llm_understand(lines, esp32, date):
           "Do not invent people or events not supported by data.")
     out = llm([{"role": "user", "content": prompt}], max_new_tokens=3000,
               do_sample=False)[0]["generated_text"][-1]["content"]
-    try:
-        return json.loads(out[out.index("{"):out.rindex("}") + 1])
-    except Exception:
-        return {"summary": "", "llm_output": out, "cigarette_count": 0, "events": []}
+    return parse_llm_output(out)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -83,6 +123,10 @@ def main():
                  for c in result.pop("corrected_segments", [])}
     for ln in lines:
         ln["corrected_text"] = corrected.get((ln["start"], ln["end"]))
+    if a.manifest:
+        with open(a.manifest) as f:
+            manifest = json.load(f)
+        map_recording_times(lines, manifest.get("timestamp_map", []))
     result.update({"date": a.date, "language": lang, "segments": lines,
                    "esp32": esp32})
     json.dump(result, open(a.out, "w"), ensure_ascii=False, indent=1)
