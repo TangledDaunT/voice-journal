@@ -78,6 +78,46 @@ def test_media_filter_detects_sustained_narration_and_repeated_calls_to_action()
                for item in audit)
 
 
+def test_media_filter_catches_hindi_and_historical_documentary_cues_only():
+    lines = [
+        {"start": "15:43:00", "end": "15:43:08", "speaker": "Shreyansh",
+         "text": "घर पर आज क्या बनाना है?"},
+        {"start": "15:50:54", "end": "15:51:04", "speaker": "Speaker 1",
+         "text": "The whaling station stood on the opposite side of the island."},
+        {"start": "15:51:32", "end": "15:51:37", "speaker": "Speaker 1",
+         "text": "अंतार्टिका फाइनली प्रूव सब्सक्राइब"},
+        {"start": "15:51:37", "end": "15:51:40", "speaker": "Speaker 1",
+         "text": "सब्सक्राइब"},
+        {"start": "15:51:53", "end": "15:51:56", "speaker": "Speaker 1",
+         "text": "सब्सक्राइब"},
+        {"start": "15:51:57", "end": "15:52:00", "speaker": "Speaker 1",
+         "text": "सब्सक्राइब"},
+        {"start": "15:53:00", "end": "15:53:08", "speaker": "Shreyansh",
+         "text": "कल के लिए कुछ सामान लेना है।"},
+        {"start": "15:55:12", "end": "15:55:23", "speaker": "Speaker 2",
+         "text": "The Germans sailed toward Norway to hunt whales and produce oil."},
+        {"start": "15:55:23", "end": "15:55:35", "speaker": "Speaker 2",
+         "text": "Nazis in the Third Reich later used whale oil, while Hitler ordered ships across the sea."},
+        {"start": "15:59:38", "end": "15:59:45", "speaker": "Speaker 1",
+         "text": "यह सब्सक्राइब होता है"},
+        {"start": "16:00:00", "end": "16:00:08", "speaker": "Shreyansh",
+         "text": "आज घर में दाल और चावल हैं।"},
+    ]
+
+    kept, audit = remove_media_segments(lines)
+
+    assert [segment["text"] for segment in kept] == [
+        "घर पर आज क्या बनाना है?",
+        "कल के लिए कुछ सामान लेना है।",
+        "आज घर में दाल और चावल हैं।",
+    ]
+    assert len(audit) == 8
+    assert any(item["reason"] == "whaling station documentary context" for item in audit)
+    assert any(item["reason"] == "Hindi Antarctica reference" for item in audit)
+    assert any(item["reason"] == "Hindi channel call-to-action" for item in audit)
+    assert any(item["reason"] == "historical documentary narration" for item in audit)
+
+
 def test_analysis_aliases_prioritize_two_regular_speakers():
     speakers = [
         {"speaker": "Speaker 5", "regular_or_guest": "regular",

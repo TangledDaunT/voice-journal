@@ -6,7 +6,7 @@ from .colab_pipeline import merge_speakers, map_recording_times
 from .media import remove_media_segments
 from .time_utils import format_ist
 DB=Path(os.environ.get("VOICE_JOURNAL_DB",Path.home()/"voice-journal-data/voice_journal.db"))
-_MEDIA_CLASSIFIER_VERSION = 2
+_MEDIA_CLASSIFIER_VERSION = 3
 def conn():
  DB.parent.mkdir(parents=True,exist_ok=True); c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
 def init_db():

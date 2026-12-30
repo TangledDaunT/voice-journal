@@ -125,6 +125,11 @@ _STRONG_MEDIA_CUES = (
     (re.compile(r"\bwelcome back to (?:my|the) channel\b", re.I), "channel introduction"),
     (re.compile(r"\blike (?:and|&) subscribe\b|\bsubscribe to (?:my|the) channel\b", re.I),
      "channel call-to-action"),
+    (re.compile(r"(?:अंटार्कटिका|अन्तार्कटिका|अंतार्कटिका|अंतार्टिका)", re.I),
+     "Hindi Antarctica reference"),
+    (re.compile(r"(?:सब्सक्राइब|सब्सक्राइब करें)", re.I), "Hindi channel call-to-action"),
+    (re.compile(r"\bwhaling station\b.*\bisland\b|\bisland\b.*\bwhaling station\b", re.I),
+     "whaling station documentary context"),
     (re.compile(r"\b(?:game over|mission complete|level complete|you win|you lose)\b", re.I),
      "game narration"),
     (re.compile(r"\bthis (?:video|episode|reel|gameplay)\b", re.I), "media narration"),
@@ -156,6 +161,9 @@ _ANTARCTIC_WINDOW_CUES = (
     re.compile(r"\b(?:glacier|glacial|ice|icy|snow|frozen|whaling station|iceberg)\b", re.I),
     re.compile(r"\b(?:captain|sailors?|expedition|ship|island|station)\b", re.I),
     re.compile(r"\b(?:germans?|nazis?|historical|voyage|sailed|discovered|reached)\b", re.I),
+)
+_HISTORICAL_DOCUMENTARY_CUES = re.compile(
+    r"\b(?:germans?|norway|norwegian|nazis?|third reich|hitler|whale oil)\b", re.I
 )
 _HINDI_SUBSCRIBE_CUE = re.compile(r"(?:सब्सक्राइब|सब्सक्राइब करें)", re.I)
 _DEVANAGARI = re.compile(r"[\u0900-\u097f]")
@@ -209,6 +217,18 @@ def _timeline_seconds(value):
 def _antarctic_documentary_window(text):
     words = re.findall(r"[a-z']+", text.lower())
     english_count = sum(word in _ENGLISH_FUNCTION_WORDS for word in words)
+    historical_cues = {
+        cue.lower() for cue in _HISTORICAL_DOCUMENTARY_CUES.findall(text)
+    }
+    historical_narration = bool(re.search(
+        r"\b(?:was|were|had|sailed|arrived|reached|crossed|found|led|"
+        r"captain|sailors?)\b", text, re.I
+    ))
+    if (len(words) >= 20 and english_count >= 4 and len(historical_cues) >= 2
+            and historical_narration and not _HINGLISH_CUES.search(text)):
+        return {"is_media": True, "confidence": 0.92,
+                "reason": "historical documentary narration"}
+
     cue_count = sum(bool(pattern.search(text)) for pattern in _ANTARCTIC_WINDOW_CUES)
     third_person_narration = bool(re.search(
         r"\b(?:was|were|had|sailed|arrived|reached|crossed|found|led|"
