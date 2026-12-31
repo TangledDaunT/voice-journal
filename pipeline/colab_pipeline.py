@@ -565,7 +565,9 @@ def _generate_json(llm, prompt, max_new_tokens):
             return _parse_json_object(text)
         except ValueError:
             if attempt == 2:
-                raise
+                print("Qwen JSON invalid after retries, using empty part", file=sys.stderr)
+                return {"summary":"","timeline":"","citations":[],"corrected_segments":[],
+                        "llm_output":"","cigarette_count":0,"sleep_start":None,"sleep_end":None,"events":[]}
 
 
 def _is_cuda_oom(error, torch):
@@ -797,8 +799,16 @@ def main():
         line["source_type"] = "speech"
     with open(a.esp32) as f:
         esp32 = json.load(f)
+    with open(a.out + ".checkpoint.json","w") as f:
+        json.dump({"date":a.date,"language":lang,"segments":lines,"media_audit":media_audit},f,ensure_ascii=False)
+    print(f"Checkpoint {len(lines)} segments", flush=True)
     if lines:
-        result = llm_understand(lines, esp32, a.date, tier="daily")
+        try:
+            result = llm_understand(lines, esp32, a.date, tier="daily")
+        except Exception as ex:
+            print(f"LLM summary failed, keeping transcript: {ex}", file=sys.stderr)
+            result = {"summary":"","llm_output":"","cigarette_count":len(esp32.get("cigarettes",[])),
+                      "sleep_start":None,"sleep_end":None,"events":[],"corrected_segments":[]}
     else:
         result = {
             "summary": "",
