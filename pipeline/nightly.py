@@ -186,6 +186,13 @@ if __name__ == "__main__":
     else:
         date = sys.argv[1] if len(sys.argv) > 1 else (datetime.now(IST) - timedelta(days=1)).strftime("%Y-%m-%d")
         m = package(date)
+        # Colab needs the user Gmail/GPU step; until that runs, transcribe
+        # locally with the Swift model so the dashboard always has a transcript.
+        try:
+            from .local_fallback import transcribe_bundle
+            m["local_fallback_segments"] = transcribe_bundle(date)
+        except Exception as ex:
+            m["local_fallback_error"] = str(ex)
         print(json.dumps({"date": date, "chunks": len(m["chunks"]),
                           "cleaned": len(m["cleaned"]),
                           "cigarettes": len(m["esp32"]["cigarettes"]),

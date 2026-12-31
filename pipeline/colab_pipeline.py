@@ -449,8 +449,13 @@ def remove_media_segments(segments):
             end - start == 1 and unknown_source
             and len(segments[start].get("text", "")) >= 280
         )
-        if end - start >= 2 or single_long_segment:
-            run_text = " ".join(segment.get("text", "") for segment in segments[start:end])
+        # Classify in small windows: one strong cue in a whole-day run must
+        # not mark every segment as media.
+        for win_start in range(start, end, 4):
+            win_end = min(win_start + 4, end)
+            if win_end - win_start < 2 and not single_long_segment:
+                continue
+            run_text = " ".join(segment.get("text", "") for segment in segments[win_start:win_end])
             run_hinglish_count = len(_HINGLISH_CUES.findall(run_text))
             language_shift = (
                 speaker_hinglish_counts[speaker] >= 3
@@ -461,7 +466,7 @@ def remove_media_segments(segments):
                 unidentified_speaker=unknown_source,
             )
             if run_result["is_media"]:
-                for index in range(start, end):
+                for index in range(win_start, win_end):
                     if not results[index]["is_media"]:
                         results[index] = run_result
         start = end
@@ -471,6 +476,8 @@ def remove_media_segments(segments):
         if result["is_media"]:
             audit.append({
                 "start": segment.get("start"), "end": segment.get("end"),
+                "recorded_start": segment.get("recorded_start"),
+                "recorded_end": segment.get("recorded_end"),
                 "speaker": segment.get("speaker", "Unknown"),
                 "text": segment.get("text", ""), "reason": result["reason"],
                 "confidence": result["confidence"],
