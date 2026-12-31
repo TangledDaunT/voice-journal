@@ -163,8 +163,12 @@ def test_cigarette_detector_replays_december_30_golden_day_when_sensor_db_exists
         for event in result["cigarettes"]
     ]
 
+    # 2026-12-31 merged-plateau fix also recovers the strong evening
+    # rises at 20:20, 21:36 and 22:43 (peak delta 159/175/443) that
+    # the old filtered-rise gate rejected.
     assert event_times == [
-        "03:26", "09:42", "15:01", "16:23", "17:37", "18:22",
+        "03:26", "09:42", "15:01", "16:23", "17:38", "18:22",
+        "20:20", "21:36", "22:43",
     ]
     near_miss_times = {
         datetime.fromtimestamp(event["start"], IST).strftime("%H:%M")
