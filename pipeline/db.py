@@ -37,6 +37,10 @@ def _migrate(c):
   "media_classifier_version": "INTEGER NOT NULL DEFAULT 0",
   "transcription_model": "TEXT",
   "summary_model": "TEXT",
+  "transcript_source": "TEXT",
+  "colab_status": "TEXT",
+  "colab_error": "TEXT",
+  "retry_count": "INTEGER NOT NULL DEFAULT 0",
  })
  _ensure_columns(c, "segments", {
   "source_type": "TEXT NOT NULL DEFAULT 'speech'",
@@ -327,18 +331,19 @@ def import_colab_result(path, diarization_path=None, manifest_path=None):
          else d.get("events",[]))
  models=d.get("model") if isinstance(d.get("model"),dict) else {}
  transcription_model=models.get("transcription")
+ transcript_source="local_fallback" if "local" in str(transcription_model or "").lower() else "colab"
  summary_model=models.get("summarization")
  sleep_periods=[event for event in events if event.get("type")=="likely_sleep"]
  sleep_start=sleep_periods[0]["ts"] if sleep_periods else d.get("sleep_start")
  sleep_end=sleep_periods[-1]["ts"] if sleep_periods else d.get("sleep_end")
  with c:
-  c.execute("INSERT INTO days(date,llm_output,summary,cigarette_count,sleep_start,sleep_end,media_classifier_version,transcription_model,summary_model) VALUES(?,?,?,?,?,?,?,?,?) "
+  c.execute("INSERT INTO days(date,llm_output,summary,cigarette_count,sleep_start,sleep_end,media_classifier_version,transcription_model,summary_model,transcript_source) VALUES(?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(date) DO UPDATE SET llm_output=excluded.llm_output,summary=excluded.summary,"
             "cigarette_count=excluded.cigarette_count,sleep_start=excluded.sleep_start,sleep_end=excluded.sleep_end,"
             "media_classifier_version=excluded.media_classifier_version,"
-            "transcription_model=excluded.transcription_model,summary_model=excluded.summary_model",
+            "transcription_model=excluded.transcription_model,summary_model=excluded.summary_model,transcript_source=excluded.transcript_source",
             (date,d.get("llm_output"),"",cigarette_count,sleep_start,sleep_end,
-             _MEDIA_CLASSIFIER_VERSION,transcription_model,summary_model))
+             _MEDIA_CLASSIFIER_VERSION,transcription_model,summary_model,transcript_source))
   c.execute("DELETE FROM segments WHERE date=?",(date,))
   c.execute("DELETE FROM events WHERE date=?",(date,))
   c.execute("DELETE FROM speaker_daily WHERE date=?",(date,))

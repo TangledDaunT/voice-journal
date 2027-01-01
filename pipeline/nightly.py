@@ -183,17 +183,50 @@ if __name__ == "__main__":
             "weekly_analysis": weekly_report(connection, date),
         }
         print(json.dumps(summary, ensure_ascii=False))
+    elif len(sys.argv) > 1 and sys.argv[1] == "colab-retry":
+        # Pipeline-invoked Colab test/retry for one already-packaged date.
+        from .colab_runner import run_colab, load_status
+        date = sys.argv[2]
+        try:
+            segments = run_colab(date)
+            print(json.dumps({"date": date, "source": "colab",
+                              "segments": segments}))
+        except Exception as ex:
+            print(json.dumps({"date": date, "source": "local_fallback",
+                              "colab_error": str(ex)[:1000],
+                              "status": load_status().get(date, {})},
+                             ensure_ascii=False))
     else:
         date = sys.argv[1] if len(sys.argv) > 1 else (datetime.now(IST) - timedelta(days=1)).strftime("%Y-%m-%d")
         m = package(date)
-        # Colab needs the user Gmail/GPU step; until that runs, transcribe
-        # locally with the Swift model so the dashboard always has a transcript.
+        # The pipeline invokes Colab itself (free T4 only). If Colab refuses,
+        # keep a clearly labelled local fallback and queue a retry next night.
+        from .colab_runner import run_colab, pending_dates, record
+        result = {"date": date, "chunks": len(m["chunks"]),
+                  "cleaned": len(m["cleaned"]),
+                  "cigarettes": len(m["esp32"]["cigarettes"]),
+                  "sleep_periods": len(m["esp32"]["sleep"])}
         try:
-            from .local_fallback import transcribe_bundle
-            m["local_fallback_segments"] = transcribe_bundle(date)
+            result["segments"] = run_colab(date)
+            result["source"] = "colab"
         except Exception as ex:
-            m["local_fallback_error"] = str(ex)
-        print(json.dumps({"date": date, "chunks": len(m["chunks"]),
-                          "cleaned": len(m["cleaned"]),
-                          "cigarettes": len(m["esp32"]["cigarettes"]),
-                          "sleep_periods": len(m["esp32"]["sleep"])}, indent=1))
+            result["source"] = "local_fallback"
+            result["colab_error"] = str(ex)[:1000]
+            try:
+                from .local_fallback import transcribe_bundle
+                result["segments"] = transcribe_bundle(date)
+                record(date, source="local_fallback",
+                       status="local_fallback", error=str(ex)[:1000],
+                       segments=result["segments"])
+            except Exception as lex:
+                result["local_fallback_error"] = str(lex)
+        # Retry older pending nights once each; never redo finished Colab nights.
+        for pending in pending_dates():
+            if pending == date:
+                continue
+            try:
+                run_colab(pending)
+                result.setdefault("retried_ok", []).append(pending)
+            except Exception:
+                result.setdefault("retried_failed", []).append(pending)
+        print(json.dumps(result, indent=1, ensure_ascii=False))
